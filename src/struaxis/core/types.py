@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 
 
-class TypeKind(str, Enum):
+class TypeKind(StrEnum):
     FILE = "file"
     JSON = "json"
     VALUE = "value"

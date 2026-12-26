@@ -1,0 +1,78 @@
+name: Feature request
+description: Suggest a new capability or improvement for Struaxis.
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the idea. Struaxis keeps its core stdlib-only and model-agnostic, so please frame requests around generic runtime, adapter, gate, preset, CLI or docs capabilities. Model-specific requests usually belong in the consuming project.
+
+        **Do not include secrets, credentials or private data.** For security issues, use [GitHub Security Advisories](https://github.com/Kyaxris-Labs/Struaxis/security/advisories/new).
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do, and what is missing or painful today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior, API, config or CLI you would like. Sketches and examples are welcome.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds or other designs you considered.
+    validations:
+      required: false
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of Struaxis does this relate to?
+      options:
+        - Core runtime / scheduler
+        - Cache / resume
+        - Artifacts / CAS
+        - Ledger
+        - Executors (local, subprocess, pools, SSH)
+        - Teacher adapter
+        - Vast.ai adapter
+        - Gates
+        - AI presets
+        - CLI
+        - Docs / examples / packaging
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Design fit
+      description: Does this preserve a stdlib-only core, keep vendor/model names out of core, and fit the local-first design in docs/design.md? Note any conflicts or extras needed.
+    validations:
+      required: false
+  - type: dropdown
+    id: contribution
+    attributes:
+      label: Would you be willing to contribute a PR?
+      options:
+        - "Yes"
+        - "Maybe, with guidance"
+        - "No"
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and discussions and could not find a duplicate.
+          required: true
+        - label: I removed all secrets, credentials and private data from this request.
+          required: true

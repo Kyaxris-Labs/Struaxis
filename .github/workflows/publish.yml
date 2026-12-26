@@ -1,0 +1,73 @@
+name: Publish
+
+# Publishes sdists/wheels to PyPI using Trusted Publishing (OIDC).
+# No API token, password or repository secret is used or stored.
+#
+# One-time setup before the first release:
+#   1. On PyPI, add a Trusted Publisher for this project:
+#        Owner:       Kyaxris-Labs
+#        Repository:  Struaxis
+#        Workflow:    publish.yml
+#        Environment: pypi
+#   2. In GitHub repository settings, create an environment named `pypi`
+#      (optionally with required reviewers/protection rules).
+#
+# Runs only for published GitHub releases. Manual workflow_dispatch runs build
+# and check the distributions but intentionally skip the PyPI publish job.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build distributions
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install build tooling
+        run: python -m pip install build twine
+      - name: Build sdist and wheel
+        run: python -m build
+      - name: Check distribution metadata
+        run: twine check dist/*
+      - name: Upload distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish to PyPI
+    needs: build
+    if: github.event_name == 'release' && github.event.action == 'published'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/p/struaxis
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+      - name: Publish to PyPI (Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1

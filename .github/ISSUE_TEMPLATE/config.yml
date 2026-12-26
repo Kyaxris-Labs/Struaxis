@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions and ideas (GitHub Discussions)
+    url: https://github.com/Kyaxris-Labs/Struaxis/discussions
+    about: Ask usage questions, share pipelines, and discuss ideas with the maintainers and community.
+  - name: Report a security vulnerability privately
+    url: https://github.com/Kyaxris-Labs/Struaxis/security/advisories/new
+    about: Do not open public issues for security vulnerabilities. Use GitHub Security Advisories to report privately.

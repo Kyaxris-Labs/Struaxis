@@ -18,7 +18,7 @@ from struaxis.core.errors import (
     RetryableError,
     StruaxisError,
 )
-from struaxis.core.types import Artifact, File, JSON, Text, TypeKind, TypeMarker, Value
+from struaxis.core.types import JSON, Artifact, File, Text, TypeKind, TypeMarker, Value
 from struaxis.redaction import REDACTED, redact_text, redact_value
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from struaxis.core.context import NodeContext, RedactingFilter
 from struaxis.core.errors import (
     AdapterUnavailableError,
     ArtifactCorruptError,
@@ -15,7 +16,10 @@ from struaxis.core.errors import (
     RetryableError,
     StruaxisError,
 )
-from struaxis.core.types import Artifact, File, JSON, Text, TypeKind, TypeMarker, Value
+from struaxis.core.graph import Graph
+from struaxis.core.node import NodeSpec, RetryPolicy, node, source_fingerprint
+from struaxis.core.pipeline import Pipeline
+from struaxis.core.types import JSON, Artifact, File, Text, TypeKind, TypeMarker, Value
 
 __all__ = [
     "AdapterUnavailableError",
@@ -27,13 +31,21 @@ __all__ = [
     "DagValidationError",
     "File",
     "GateRejected",
+    "Graph",
     "JSON",
     "LedgerError",
+    "NodeContext",
     "NodeExecutionError",
+    "NodeSpec",
+    "Pipeline",
+    "RedactingFilter",
+    "RetryPolicy",
     "RetryableError",
     "StruaxisError",
     "Text",
     "TypeKind",
     "TypeMarker",
     "Value",
+    "node",
+    "source_fingerprint",
 ]

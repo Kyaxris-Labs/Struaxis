@@ -11,7 +11,7 @@ build/
 .coverage
 htmlcov/
 .struaxis/
-artifacts/
+/artifacts/
 .env
 *.key
 *.pem
