@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import pytest
 
@@ -389,9 +389,13 @@ def test_s3_config_and_store_repr_are_safe():
     env = default_env(TEST_AWS_SESSION_TOKEN=SESSION_TOKEN)
     config = make_config(prefix="team", timeout=12.5)
     config_text = repr(config)
+    assert config.endpoint_url == "https://s3.example.test"
+    config_endpoint = urlsplit(config.endpoint_url)
+    assert config_endpoint.scheme == "https"
+    assert config_endpoint.hostname == "s3.example.test"
     assert "S3Config" in config_text
     assert "test-bucket" in config_text
-    assert "https://s3.example.test" in config_text
+    assert f"endpoint_url={config.endpoint_url!r}" in config_text
     assert "TEST_AWS_ACCESS_KEY_ID" in config_text
     assert "TEST_AWS_SECRET_ACCESS_KEY" in config_text
     assert "TEST_AWS_SESSION_TOKEN" in config_text
@@ -402,9 +406,12 @@ def test_s3_config_and_store_repr_are_safe():
     client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, content=b"")))
     store = S3ObjectStore(config, client=client, environ=env)
     store_text = repr(store)
+    store_endpoint = urlsplit(store.config.endpoint_url)
+    assert store_endpoint.scheme == "https"
+    assert store_endpoint.hostname == "s3.example.test"
     assert "S3ObjectStore" in store_text
     assert "test-bucket" in store_text
-    assert "https://s3.example.test" in store_text
+    assert f"endpoint_url={store.config.endpoint_url!r}" in store_text
     assert "TEST_AWS_ACCESS_KEY_ID" in store_text
     for secret in (ACCESS_KEY, SECRET_KEY, SESSION_TOKEN):
         assert secret not in store_text

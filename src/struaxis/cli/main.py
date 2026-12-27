@@ -499,6 +499,17 @@ def _print_json(payload: Any) -> None:
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2, default=_json_default))
 
 
+def _public_billing_mode(value: object) -> str | None:
+    """Return an allowlisted billing mode label for display."""
+
+    normalized = value.strip().upper() if isinstance(value, str) else ""
+    if normalized == "PREPAID":
+        return "PREPAID"
+    if normalized == "POSTPAID":
+        return "POSTPAID"
+    return None
+
+
 def _fail_fast_setting(args: argparse.Namespace, data: Mapping[str, Any]) -> bool | None:
     if getattr(args, "no_fail_fast", False):
         return False
@@ -1039,7 +1050,12 @@ def _cmd_runpod(args: argparse.Namespace) -> int:
     try:
         if command == "balance":
             account = client.account()
-            _print_json({"balance_usd": account.balance, "billing_mode": account.billing_mode})
+            _print_json(
+                {
+                    "balance_usd": account.balance,
+                    "billing_mode": _public_billing_mode(account.billing_mode),
+                }
+            )
             return 0
         if command == "list":
             rows = []
@@ -1075,7 +1091,7 @@ def _cmd_runpod(args: argparse.Namespace) -> int:
                     "balance_usd": decision.balance_usd,
                     "hourly_cost_usd": decision.hourly_cost_usd,
                     "estimated_max_cost_usd": decision.estimated_max_cost_usd,
-                    "billing_mode": decision.billing_mode,
+                    "billing_mode": _public_billing_mode(decision.billing_mode),
                 }
             )
             return 0 if decision.allowed else 1

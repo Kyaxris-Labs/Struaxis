@@ -11,6 +11,7 @@ import sys
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -587,9 +588,13 @@ def test_api_key_read_at_request_time_and_never_in_repr(monkeypatch):
         return httpx.Response(200, json={"balanceAmount": 10.0, "billingMode": "PREPAID"})
 
     client, _ = _make_client(handler, environ=env)
-    assert SECRET not in repr(client)
-    assert "RUNPOD_API_KEY" in repr(client)
-    assert "https://api.runpod.io" in repr(client)
+    client_repr = repr(client)
+    assert SECRET not in client_repr
+    assert "RUNPOD_API_KEY" in client_repr
+    parsed_base_url = urlsplit(client.base_url)
+    assert parsed_base_url.scheme == "https"
+    assert parsed_base_url.hostname == "api.runpod.io"
+    assert f"base_url={client.base_url!r}" in client_repr
 
     with pytest.raises(RunpodConfigError):
         client.get_balance()

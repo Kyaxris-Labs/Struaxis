@@ -21,6 +21,17 @@ from struaxis.adapters.runpod import (
 )
 
 
+def _public_billing_mode(value: object) -> str | None:
+    """Return an allowlisted billing mode label for display."""
+
+    normalized = value.strip().upper() if isinstance(value, str) else ""
+    if normalized == "PREPAID":
+        return "PREPAID"
+    if normalized == "POSTPAID":
+        return "POSTPAID"
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--start", metavar="POD_ID")
@@ -52,7 +63,7 @@ def main() -> int:
             json.dumps(
                 {
                     "balance_usd": account.balance,
-                    "billing_mode": account.billing_mode,
+                    "billing_mode": _public_billing_mode(account.billing_mode),
                 }
             )
         )

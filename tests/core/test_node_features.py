@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import json
+import linecache
 import re
+import shutil
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -216,16 +220,25 @@ def test_map_node_rejects_mismatched_items_input_and_results_output():
 
 def test_source_fingerprint_reflects_module_source_helpers_and_is_path_free(tmp_path, monkeypatch):
     module_path = tmp_path / "fp_helper_mod.py"
-    module_path.write_text(
+    original_source = (
         "def helper(value):\n"
         "    return value + 1\n"
         "\n"
         "def compute(ctx, inputs, config):\n"
-        "    return helper(inputs['n'])\n",
-        encoding="utf-8",
+        "    return helper(inputs['n'])\n"
     )
+    updated_source = original_source.replace("value + 1", "value + 2")
+    module_path.write_text(original_source, encoding="utf-8")
     monkeypatch.syspath_prepend(str(tmp_path))
-    sys.modules.pop("fp_helper_mod", None)
+
+    def purge_module() -> None:
+        sys.modules.pop("fp_helper_mod", None)
+        Path(importlib.util.cache_from_source(str(module_path))).unlink(missing_ok=True)
+        shutil.rmtree(tmp_path / "__pycache__", ignore_errors=True)
+        importlib.invalidate_caches()
+        linecache.clearcache()
+
+    purge_module()
     try:
         mod = importlib.import_module("fp_helper_mod")
         fp1 = source_fingerprint(mod.compute)
@@ -233,21 +246,19 @@ def test_source_fingerprint_reflects_module_source_helpers_and_is_path_free(tmp_
         assert fp1 == source_fingerprint(mod.compute)
         assert str(tmp_path) not in fp1
 
-        module_path.write_text(
-            "def helper(value):\n"
-            "    return value + 2\n"
-            "\n"
-            "def compute(ctx, inputs, config):\n"
-            "    return helper(inputs['n'])\n",
-            encoding="utf-8",
-        )
-        fp2 = source_fingerprint(mod.compute)
+        module_path.write_text(updated_source, encoding="utf-8")
+        fp_edited = source_fingerprint(mod.compute)
+        assert HEX64.match(fp_edited)
+        assert fp_edited != fp1
+
+        purge_module()
+        reloaded = importlib.import_module("fp_helper_mod")
+        assert reloaded.compute(None, {"n": 1}, {}) == 3
+        fp2 = source_fingerprint(reloaded.compute)
         assert HEX64.match(fp2)
         assert fp2 != fp1
-
-        sys.modules.pop("fp_helper_mod", None)
-        reloaded = importlib.import_module("fp_helper_mod")
-        assert source_fingerprint(reloaded.compute) == fp2
+        assert fp2 == source_fingerprint(reloaded.compute)
+        assert str(tmp_path) not in fp2
 
         def replacement_helper(value):
             return value * 10
@@ -257,6 +268,7 @@ def test_source_fingerprint_reflects_module_source_helpers_and_is_path_free(tmp_
         assert fp3 != fp2
     finally:
         sys.modules.pop("fp_helper_mod", None)
+        linecache.clearcache()
 
 
 def test_source_fingerprint_handles_dynamic_helpers_cycles_and_unsafes():
