@@ -1640,3 +1640,326 @@ def test_injected_apis_are_not_closed_by_backend():
 
     assert backend.list_jobs() == []
     assert len(batch.calls) == 2
+
+
+# ---------------------------------------------------------------------------
+# Extended pod configuration: envFrom, volumes, scheduling
+# ---------------------------------------------------------------------------
+
+
+def _full_extended_config() -> KubernetesJobConfig:
+    return _config(
+        env={"MODE": "train"},
+        env_from_secrets=["db-secret"],
+        env_from_config_maps=["app-config"],
+        volumes=[
+            {"name": "data", "persistentVolumeClaim": {"claimName": "train-data"}},
+            {
+                "name": "config",
+                "configMap": {
+                    "name": "trainer-config",
+                    "items": [{"key": "train.yaml", "path": "train.yaml"}],
+                    "optional": True,
+                },
+            },
+            {
+                "name": "creds",
+                "secret": {
+                    "secretName": "trainer-secret",
+                    "defaultMode": 256,
+                },
+            },
+            {"name": "scratch", "emptyDir": {"medium": "Memory", "sizeLimit": "1Gi"}},
+        ],
+        volume_mounts=[
+            {"name": "data", "mountPath": "/data"},
+            {"name": "config", "mountPath": "/config", "readOnly": True},
+            {"name": "creds", "mountPath": "/creds", "readOnly": True},
+            {"name": "scratch", "mountPath": "/scratch"},
+        ],
+        node_selector={"pool": "gpu", "arch": "amd64"},
+        tolerations=[
+            {
+                "key": "dedicated",
+                "operator": "Equal",
+                "value": "gpu",
+                "effect": "NoSchedule",
+                "tolerationSeconds": 30,
+            },
+            {"operator": "Exists", "effect": "NoExecute"},
+        ],
+        affinity={
+            "nodeAffinity": {
+                "requiredDuringSchedulingIgnoredDuringExecution": {
+                    "nodeSelectorTerms": [
+                        {"matchExpressions": [{"key": "gpu", "operator": "Exists"}]}
+                    ]
+                }
+            }
+        },
+        priority_class_name="high-priority",
+    )
+
+
+def test_extended_pod_config_defaults_and_defensive_copy():
+    default = KubernetesJobConfig()
+    assert default.env_from_secrets is None
+    assert default.env_from_config_maps is None
+    assert default.volumes is None
+    assert default.volume_mounts is None
+    assert default.node_selector is None
+    assert default.tolerations is None
+    assert default.affinity is None
+    assert default.priority_class_name is None
+
+    volumes = [{"name": "data", "persistentVolumeClaim": {"claimName": "pvc-1"}}]
+    mounts = [{"name": "data", "mountPath": "/data"}]
+    selector = {"pool": "cpu"}
+    tolerations = [{"key": "gpu", "operator": "Equal", "value": "true", "effect": "NoSchedule"}]
+    affinity = {"nodeAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": []}}
+    secrets = ["db-secret"]
+    config_maps = ["app-config"]
+    config = _config(
+        env_from_secrets=secrets,
+        env_from_config_maps=config_maps,
+        volumes=volumes,
+        volume_mounts=mounts,
+        node_selector=selector,
+        tolerations=tolerations,
+        affinity=affinity,
+    )
+    volumes[0]["persistentVolumeClaim"]["claimName"] = "mutated"
+    volumes.append({"name": "extra", "emptyDir": {}})
+    mounts[0]["mountPath"] = "/mutated"
+    selector["pool"] = "mutated"
+    tolerations[0]["value"] = "mutated"
+    affinity["nodeAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"].append(1)
+    secrets.append("mutated-secret")
+    config_maps.append("mutated-config")
+
+    assert config.env_from_secrets == ["db-secret"]
+    assert config.env_from_config_maps == ["app-config"]
+    assert config.volumes == [
+        {"name": "data", "persistentVolumeClaim": {"claimName": "pvc-1"}}
+    ]
+    assert config.volume_mounts == [{"name": "data", "mountPath": "/data"}]
+    assert config.node_selector == {"pool": "cpu"}
+    assert config.tolerations == [
+        {"key": "gpu", "operator": "Equal", "value": "true", "effect": "NoSchedule"}
+    ]
+    assert config.affinity == {
+        "nodeAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": []}
+    }
+
+
+def test_submit_job_includes_env_from_volumes_mounts_and_scheduling_manifest():
+    config = _full_extended_config()
+    backend, batch, _ = _make_backend(config=config)
+    batch.create_result = None
+
+    backend.submit_job("train-extended", ["python", "train.py"])
+
+    body = batch.calls[0][1]["body"]
+    pod_spec = body["spec"]["template"]["spec"]
+    container = pod_spec["containers"][0]
+    assert container["envFrom"] == [
+        {"secretRef": {"name": "db-secret"}},
+        {"configMapRef": {"name": "app-config"}},
+    ]
+    assert container["volumeMounts"] == config.volume_mounts
+    assert pod_spec["volumes"] == config.volumes
+    assert pod_spec["nodeSelector"] == {"pool": "gpu", "arch": "amd64"}
+    assert pod_spec["tolerations"] == config.tolerations
+    assert pod_spec["affinity"] == config.affinity
+    assert pod_spec["priorityClassName"] == "high-priority"
+    assert container["env"] == [{"name": "MODE", "value": "train"}]
+    assert body["metadata"]["name"] == "train-extended"
+    assert body["spec"]["backoffLimit"] == 0
+
+
+def test_submit_job_accepts_per_call_overrides_for_extended_fields():
+    config = _full_extended_config()
+    backend, batch, _ = _make_backend(config=config)
+    batch.create_result = None
+
+    call_tolerations = [
+        {"key": "spot", "operator": "Equal", "value": "true", "effect": "PreferNoSchedule"}
+    ]
+    call_volumes = [{"name": "work", "emptyDir": {}}]
+    call_mounts = [{"name": "work", "mountPath": "/work"}]
+    call_affinity = {"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": []}}
+    backend.submit_job(
+        "train-override",
+        ["python", "train.py"],
+        env_from_secrets=["call-secret"],
+        env_from_config_maps=[],
+        volumes=call_volumes,
+        volume_mounts=call_mounts,
+        node_selector={"pool": "override"},
+        tolerations=call_tolerations,
+        affinity=call_affinity,
+        priority_class_name="override-priority",
+    )
+
+    pod_spec = batch.calls[0][1]["body"]["spec"]["template"]["spec"]
+    container = pod_spec["containers"][0]
+    assert container["envFrom"] == [{"secretRef": {"name": "call-secret"}}]
+    assert container["volumeMounts"] == call_mounts
+    assert pod_spec["volumes"] == call_volumes
+    # nodeSelector merges over config values; other fields replace config values.
+    assert pod_spec["nodeSelector"] == {"pool": "override", "arch": "amd64"}
+    assert pod_spec["tolerations"] == call_tolerations
+    assert pod_spec["affinity"] == call_affinity
+    assert pod_spec["priorityClassName"] == "override-priority"
+    # Manifest carries copies, not the caller's mutable objects.
+    assert pod_spec["volumes"][0] is not call_volumes[0]
+    assert container["volumeMounts"][0] is not call_mounts[0]
+
+
+def test_submit_job_allows_call_mounts_referencing_config_volumes():
+    config = _config(
+        volumes=[{"name": "shared", "persistentVolumeClaim": {"claimName": "shared-pvc"}}]
+    )
+    backend, batch, _ = _make_backend(config=config)
+    batch.create_result = None
+
+    backend.submit_job(
+        "train-mount",
+        ["echo", "hi"],
+        volume_mounts=[{"name": "shared", "mountPath": "/shared", "readOnly": False}],
+    )
+
+    body = batch.calls[0][1]["body"]
+    pod_spec = body["spec"]["template"]["spec"]
+    assert pod_spec["volumes"] == [
+        {"name": "shared", "persistentVolumeClaim": {"claimName": "shared-pvc"}}
+    ]
+    assert pod_spec["containers"][0]["volumeMounts"] == [
+        {"name": "shared", "mountPath": "/shared", "readOnly": False}
+    ]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"env_from_secrets": "db-secret"},
+        {"env_from_secrets": ["Bad_Name"]},
+        {"env_from_secrets": [5]},
+        {"env_from_config_maps": ["UPPER"]},
+        {"env_from_config_maps": ["ok", "bad_name"]},
+        {"volumes": "not-a-list"},
+        {"volumes": [{"name": "data"}]},
+        {"volumes": [{"name": "Bad", "emptyDir": {}}]},
+        {"volumes": [{"name": "data", "unknownSource": {}}]},
+        {"volumes": [{"name": "data", "emptyDir": {}, "secret": {"secretName": "ok"}}]},
+        {"volumes": [{"name": "data", "persistentVolumeClaim": {}}]},
+        {"volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "Bad_Name"}}]},
+        {"volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "ok", "readOnly": "yes"}}]},
+        {"volumes": [{"name": "data", "configMap": {"name": "Bad_Name"}}]},
+        {"volumes": [{"name": "data", "configMap": {"name": "ok", "items": [{"key": "k"}]}}]},
+        {"volumes": [{"name": "data", "secret": {"secretName": "Bad_Name"}}]},
+        {"volumes": [{"name": "data", "secret": {"secretName": "ok", "optional": "yes"}}]},
+        {"volumes": [{"name": "data", "emptyDir": {"sizeLimit": 5}}]},
+        {"volumes": [{"name": "data", "emptyDir": {}}, {"name": "data", "emptyDir": {}}]},
+        {"volumes": [{5: "x", "name": "data", "emptyDir": {}}]},
+        {"volume_mounts": [{"name": "missing", "mountPath": "/x"}]},
+        {
+            "volumes": [{"name": "data", "emptyDir": {}}],
+            "volume_mounts": [{"name": "data"}],
+        },
+        {
+            "volumes": [{"name": "data", "emptyDir": {}}],
+            "volume_mounts": [{"name": "data", "mountPath": ""}],
+        },
+        {
+            "volumes": [{"name": "data", "emptyDir": {}}],
+            "volume_mounts": [{"name": "data", "mountPath": "/a:b"}],
+        },
+        {
+            "volumes": [{"name": "data", "emptyDir": {}}],
+            "volume_mounts": [{"name": "data", "mountPath": "/a", "readOnly": "yes"}],
+        },
+        {"node_selector": "pool=gpu"},
+        {"node_selector": {"pool": 1}},
+        {"node_selector": {"": "gpu"}},
+        {"tolerations": "not-a-list"},
+        {"tolerations": ["not-a-mapping"]},
+        {"tolerations": [{"operator": "Nope"}]},
+        {"tolerations": [{"effect": "Sometimes"}]},
+        {"tolerations": [{"tolerationSeconds": -1}]},
+        {"tolerations": [{"tolerationSeconds": True}]},
+        {"affinity": ["not", "a", "mapping"]},
+        {"affinity": {5: "x"}},
+        {"priority_class_name": "   "},
+    ],
+)
+def test_extended_config_rejects_invalid_values(kwargs):
+    with pytest.raises(KubernetesJobConfigError):
+        _config(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"env_from_secrets": ["Bad_Name"]},
+        {"env_from_config_maps": "not-a-list"},
+        {"volumes": [{"name": "data", "persistentVolumeClaim": {}}]},
+        {"volumes": [{"name": "data", "emptyDir": {"sizeLimit": 1}}]},
+        {"volumes": [{"name": "data", "emptyDir": {}}], "volume_mounts": [{"name": "other", "mountPath": "/x"}]},
+        {"volume_mounts": [{"name": "missing", "mountPath": "/x"}]},
+        {"node_selector": {"pool": 1}},
+        {"tolerations": [{"effect": "Bad"}]},
+        {"affinity": "not-a-mapping"},
+        {"priority_class_name": ""},
+    ],
+)
+def test_submit_job_rejects_invalid_extended_overrides_without_api_call(kwargs):
+    backend, batch, _ = _make_backend()
+    with pytest.raises(KubernetesJobConfigError):
+        backend.submit_job("train-1", ["echo", "hi"], **kwargs)
+    assert batch.calls == []
+
+
+def test_extended_config_repr_and_errors_do_not_leak_secret_values():
+    config = _config(
+        env={"SECRET_TOKEN": ENV_SECRET},
+        env_from_secrets=["db-secret"],
+        volumes=[
+            {"name": "data", "persistentVolumeClaim": {"claimName": "data-pvc"}},
+            {"name": "creds", "secret": {"secretName": "trainer-secret"}},
+        ],
+        volume_mounts=[{"name": "data", "mountPath": "/data"}],
+        node_selector={"pool": "gpu"},
+        tolerations=[{"key": "dedicated", "value": CALL_SECRET, "effect": "NoSchedule"}],
+        affinity={"nodeAffinity": {"secretValue": API_SECRET}},
+    )
+    text = repr(config)
+    assert ENV_SECRET not in text
+    assert CALL_SECRET not in text
+    assert API_SECRET not in text
+    assert "data" in text
+    assert "env_from_secret_count=1" in text
+    assert "has_affinity=True" in text
+
+    backend, _, _ = _make_backend(config=config)
+    assert API_SECRET not in repr(backend)
+
+    with pytest.raises(KubernetesJobConfigError) as excinfo:
+        _config(
+            volumes=[
+                {
+                    "name": "creds",
+                    "secret": {
+                        "secretName": "ok",
+                        "data": CALL_SECRET,
+                    },
+                }
+            ]
+        )
+    assert CALL_SECRET not in str(excinfo.value)
+    with pytest.raises(KubernetesJobConfigError) as excinfo2:
+        _config(affinity={"nodeAffinity": {"   ": CALL_SECRET}})
+    assert CALL_SECRET not in str(excinfo2.value)
+    with pytest.raises(KubernetesJobConfigError) as excinfo3:
+        _config(tolerations=[{"effect": f"Bad-{CALL_SECRET}"}])
+    assert CALL_SECRET not in str(excinfo3.value)

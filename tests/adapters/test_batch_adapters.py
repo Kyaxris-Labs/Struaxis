@@ -24,6 +24,7 @@ from struaxis.adapters.batch import (  # noqa: E402
     BatchAPIError,
     BatchConfigError,
     BatchError,
+    BatchExecutor,
     BatchJob,
     BatchProvider,
     BatchRequest,
@@ -35,7 +36,13 @@ from struaxis.adapters.batch import (  # noqa: E402
     is_terminal_status,
     normalize_status,
 )
+from struaxis.adapters.teacher import (  # noqa: E402
+    TeacherBudgetError,
+    TeacherBudgetGuard,
+    TeacherBudgetPolicy,
+)
 from struaxis.core.errors import StruaxisError  # noqa: E402
+from struaxis.ledger import Ledger  # noqa: E402
 from struaxis.redaction import REDACTED  # noqa: E402
 
 SECRET = "sk-test-batch-secret-123"
@@ -2930,3 +2937,723 @@ def test_lazily_owned_clients_are_closed_on_close(factory):
     assert provider.client is None
     provider.close()
     assert provider.client is None
+
+
+# ---------------------------------------------------------------------------
+# Ledger integration, budgets, attach/resume and BatchExecutor
+# ---------------------------------------------------------------------------
+
+
+def make_ledger(tmp_path: Path, run_id: str = "run-1") -> Ledger:
+    ledger = Ledger(tmp_path / "ledger.sqlite")
+    ledger.create_run(run_id, "batch-tests")
+    return ledger
+
+
+def openai_success_row(
+    custom_id: str,
+    content: str,
+    *,
+    prompt_tokens: int,
+    completion_tokens: int,
+) -> dict[str, Any]:
+    return {
+        "id": f"batch_req_{custom_id}",
+        "custom_id": custom_id,
+        "response": {
+            "status_code": 200,
+            "body": {
+                "id": f"chatcmpl-{custom_id}",
+                "object": "chat.completion",
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                },
+            },
+        },
+        "error": None,
+    }
+
+
+def test_openai_ledger_events_usage_cost_idempotency_and_attach(tmp_path: Path):
+    ledger = make_ledger(tmp_path)
+    try:
+        rows = [
+            openai_success_row("req-1", "one", prompt_tokens=100, completion_tokens=50),
+            openai_success_row("req-2", "two", prompt_tokens=200, completion_tokens=25),
+        ]
+        seen: list[tuple[str, str]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((request.method, request.url.path))
+            if request.url.path == "/v1/files":
+                return httpx.Response(200, json={"id": "file-in"})
+            if request.method == "POST" and request.url.path == "/v1/batches":
+                return httpx.Response(
+                    200,
+                    json=openai_batch_payload(batch_id="batch_ledger", status="validating"),
+                )
+            if request.method == "GET" and request.url.path == "/v1/batches/batch_ledger":
+                return httpx.Response(
+                    200,
+                    json=openai_batch_payload(
+                        batch_id="batch_ledger",
+                        status="completed",
+                        output_file_id="file-out",
+                    ),
+                )
+            if request.url.path == "/v1/files/file-out/content":
+                return httpx.Response(200, content=jsonl_bytes(rows))
+            raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+        requests = [
+            BatchRequest("req-1", [{"role": "user", "content": "hi"}]),
+            BatchRequest("req-2", [{"role": "user", "content": "yo"}]),
+        ]
+        with make_client(handler) as client:
+            provider = OpenAIBatchProvider(
+                model="gpt-test",
+                environ={"OPENAI_API_KEY": SECRET},
+                client=client,
+                ledger=ledger,
+                run_id="run-1",
+                node_name="node-a",
+                input_cost_per_million=3.0,
+                output_cost_per_million=15.0,
+            )
+            job = provider.submit(requests)
+            assert job.batch_id == "batch_ledger"
+            assert provider.batch_id == "batch_ledger"
+            first = provider.results("batch_ledger")
+            second = provider.results("batch_ledger")
+
+        assert [result.content for result in first] == ["one", "two"]
+        assert [result.content for result in second] == ["one", "two"]
+        events = ledger.list_events("run-1", limit=None)
+        submitted = [event for event in events if event["event_type"] == "batch_submitted"]
+        assert len(submitted) == 1
+        assert submitted[0]["node_name"] == "node-a"
+        data = submitted[0]["data"]
+        assert data["batch_id"] == "batch_ledger"
+        assert data["provider"] == "openai"
+        assert data["model"] == "gpt-test"
+        assert data["request_count"] == 2
+        assert data["custom_ids"] == ["req-1", "req-2"]
+        completed = [event for event in events if event["event_type"] == "batch_completed"]
+        assert len(completed) == 1
+        usage_events = [
+            event for event in events if event["event_type"] == "batch_usage_recorded"
+        ]
+        assert len(usage_events) == 1
+        usage = ledger.list_usage("run-1")
+        assert len(usage) == 1
+        row = usage[0]
+        expected_cost = (300 * 3.0 + 75 * 15.0) / 1_000_000
+        assert row["provider"] == "openai"
+        assert row["model"] == "gpt-test"
+        assert row["prompt_tokens"] == 300
+        assert row["completion_tokens"] == 75
+        assert row["cost_usd"] == pytest.approx(expected_cost)
+        assert row["node_name"] == "node-a"
+        assert row["cached"] is False
+        assert row["metadata"]["batch_id"] == "batch_ledger"
+        assert row["metadata"]["request_count"] == 2
+
+        attach_seen: list[tuple[str, str]] = []
+
+        def attach_handler(request: httpx.Request) -> httpx.Response:
+            attach_seen.append((request.method, request.url.path))
+            if request.method == "GET" and request.url.path == "/v1/batches/batch_ledger":
+                return httpx.Response(
+                    200,
+                    json=openai_batch_payload(
+                        batch_id="batch_ledger",
+                        status="completed",
+                        output_file_id="file-out",
+                    ),
+                )
+            if request.url.path == "/v1/files/file-out/content":
+                return httpx.Response(200, content=jsonl_bytes(rows))
+            raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+        with make_client(attach_handler) as client2:
+            provider2 = OpenAIBatchProvider(
+                model="gpt-test",
+                environ={"OPENAI_API_KEY": SECRET},
+                client=client2,
+                ledger=ledger,
+                run_id="run-1",
+                node_name="node-a",
+                input_cost_per_million=3.0,
+                output_cost_per_million=15.0,
+            )
+            resumed = provider2.attach("batch_ledger")
+            assert resumed.batch_id == "batch_ledger"
+            assert provider2.get().status == "completed"
+            assert provider2.wait(timeout=1.0, poll_interval=0.1).status == "completed"
+            resumed_results = provider2.results()
+            assert [result.content for result in resumed_results] == ["one", "two"]
+
+        assert ("POST", "/v1/batches") not in attach_seen
+        assert ("POST", "/v1/files") not in attach_seen
+        assert len(ledger.list_usage("run-1")) == 1
+        assert (
+            len(
+                [
+                    event
+                    for event in ledger.list_events("run-1", limit=None)
+                    if event["event_type"] == "batch_usage_recorded"
+                ]
+            )
+            == 1
+        )
+    finally:
+        ledger.close()
+
+
+def test_failed_batch_records_status_event_without_usage(tmp_path: Path):
+    ledger = make_ledger(tmp_path)
+    try:
+        handler_calls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            handler_calls.append(request.url.path)
+            return httpx.Response(
+                200,
+                json=openai_batch_payload(
+                    batch_id="batch_fail",
+                    status="failed",
+                    errors={
+                        "object": "list",
+                        "data": [{"code": "invalid_file", "message": "bad input file"}],
+                    },
+                ),
+            )
+
+        budget = TeacherBudgetGuard(TeacherBudgetPolicy(max_requests=5))
+        with make_client(handler) as client:
+            provider = OpenAIBatchProvider(
+                model="gpt-test",
+                environ={"OPENAI_API_KEY": SECRET},
+                client=client,
+                ledger=ledger,
+                run_id="run-1",
+                input_cost_per_million=1.0,
+                output_cost_per_million=1.0,
+                budget=budget,
+            )
+            job = provider.attach("batch_fail")
+            assert job.status == "failed"
+            with pytest.raises(BatchAPIError):
+                provider.results()
+            with pytest.raises(BatchAPIError):
+                provider.wait(timeout=1.0, poll_interval=0.1)
+
+        assert handler_calls
+        assert ledger.list_usage("run-1") == []
+        events = ledger.list_events("run-1", limit=None)
+        assert [event["event_type"] for event in events].count("batch_failed") == 1
+        assert all(event["event_type"] != "batch_usage_recorded" for event in events)
+        assert budget.requests == 0
+        assert budget.spend_usd == 0.0
+    finally:
+        ledger.close()
+
+
+def test_budget_preflight_denies_submit_and_records_aggregate_once():
+    calls: list[tuple[str, str]] = []
+    rows = [
+        openai_success_row("req-1", "one", prompt_tokens=100, completion_tokens=10),
+        openai_success_row("req-2", "two", prompt_tokens=200, completion_tokens=20),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/v1/files":
+            return httpx.Response(200, json={"id": "file-in"})
+        if request.method == "POST" and request.url.path == "/v1/batches":
+            return httpx.Response(
+                200,
+                json=openai_batch_payload(batch_id="batch_budget", status="validating"),
+            )
+        if request.method == "GET" and request.url.path == "/v1/batches/batch_budget":
+            return httpx.Response(
+                200,
+                json=openai_batch_payload(
+                    batch_id="batch_budget",
+                    status="completed",
+                    output_file_id="file-out",
+                ),
+            )
+        if request.url.path == "/v1/files/file-out/content":
+            return httpx.Response(200, content=jsonl_bytes(rows))
+        raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+    too_many = [
+        BatchRequest(f"req-{index}", [{"role": "user", "content": "hi"}])
+        for index in range(3)
+    ]
+    denying = TeacherBudgetGuard(TeacherBudgetPolicy(max_requests=2))
+    with make_client(handler) as client:
+        provider = OpenAIBatchProvider(
+            model="gpt-x",
+            environ={"OPENAI_API_KEY": SECRET},
+            client=client,
+            budget=denying,
+        )
+        with pytest.raises(TeacherBudgetError):
+            provider.submit(too_many)
+    assert calls == []
+
+    budget = TeacherBudgetGuard(TeacherBudgetPolicy(max_requests=5))
+    with make_client(handler) as client:
+        provider2 = OpenAIBatchProvider(
+            model="gpt-x",
+            environ={"OPENAI_API_KEY": SECRET},
+            client=client,
+            budget=budget,
+            input_cost_per_million=2.0,
+            output_cost_per_million=10.0,
+        )
+        provider2.submit(
+            [
+                BatchRequest("req-1", [{"role": "user", "content": "hi"}]),
+                BatchRequest("req-2", [{"role": "user", "content": "yo"}]),
+            ]
+        )
+        first = provider2.results("batch_budget")
+        second = provider2.results("batch_budget")
+    assert [result.custom_id for result in first] == ["req-1", "req-2"]
+    assert [result.custom_id for result in second] == ["req-1", "req-2"]
+    snapshot = budget.snapshot()
+    expected_cost = (300 * 2.0 + 30 * 10.0) / 1_000_000
+    assert snapshot["requests"] == 2
+    assert snapshot["input_tokens"] == 300
+    assert snapshot["output_tokens"] == 30
+    assert snapshot["total_tokens"] == 330
+    assert snapshot["spend_usd"] == pytest.approx(expected_cost)
+
+
+def test_budget_spend_cap_uses_submit_estimate_and_provider_pricing():
+    calls: list[tuple[str, str]] = []
+    rows = [openai_success_row("req-1", "ok", prompt_tokens=100, completion_tokens=50)]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/v1/files":
+            return httpx.Response(200, json={"id": "file-in"})
+        if request.method == "POST" and request.url.path == "/v1/batches":
+            return httpx.Response(
+                200,
+                json=openai_batch_payload(batch_id="batch_spend", status="validating"),
+            )
+        if request.method == "GET" and request.url.path == "/v1/batches/batch_spend":
+            return httpx.Response(
+                200,
+                json=openai_batch_payload(
+                    batch_id="batch_spend",
+                    status="completed",
+                    output_file_id="file-out",
+                ),
+            )
+        if request.url.path == "/v1/files/file-out/content":
+            return httpx.Response(200, content=jsonl_bytes(rows))
+        raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+    guard = TeacherBudgetGuard(TeacherBudgetPolicy(max_spend_usd=0.01))
+    request = BatchRequest("req-1", [{"role": "user", "content": "hi"}])
+    with make_client(handler) as client:
+        provider = OpenAIBatchProvider(
+            model="gpt-x",
+            environ={"OPENAI_API_KEY": SECRET},
+            client=client,
+            budget=guard,
+            input_cost_per_million=3.0,
+            output_cost_per_million=15.0,
+        )
+        with pytest.raises(TeacherBudgetError):
+            provider.submit([request], estimated_cost_usd=2.0)
+        assert calls == []
+        provider.submit([request], estimated_cost_usd=0.005)
+        results = provider.results("batch_spend")
+    assert [result.custom_id for result in results] == ["req-1"]
+    assert guard.spend_usd == pytest.approx((100 * 3.0 + 50 * 15.0) / 1_000_000)
+
+
+class _RecordResponseOnlyBudget:
+    def __init__(self) -> None:
+        self.preflight_calls = 0
+        self.records: list[dict[str, Any]] = []
+
+    def require_preflight(self) -> None:
+        self.preflight_calls += 1
+
+    def record_response(self, usage: Any) -> None:
+        self.records.append(dict(usage))
+
+
+def test_batch_budget_supports_record_response_only_guard():
+    rows = [openai_success_row("req-1", "ok", prompt_tokens=10, completion_tokens=5)]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/files":
+            return httpx.Response(200, json={"id": "file-in"})
+        if request.method == "POST" and request.url.path == "/v1/batches":
+            return httpx.Response(
+                200,
+                json=openai_batch_payload(batch_id="batch_rr", status="validating"),
+            )
+        if request.method == "GET" and request.url.path == "/v1/batches/batch_rr":
+            return httpx.Response(
+                200,
+                json=openai_batch_payload(
+                    batch_id="batch_rr",
+                    status="completed",
+                    output_file_id="file-out",
+                ),
+            )
+        if request.url.path == "/v1/files/file-out/content":
+            return httpx.Response(200, content=jsonl_bytes(rows))
+        raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+    budget = _RecordResponseOnlyBudget()
+    request = BatchRequest("req-1", [{"role": "user", "content": "hi"}])
+    with make_client(handler) as client:
+        provider = OpenAIBatchProvider(
+            model="gpt-x",
+            environ={"OPENAI_API_KEY": SECRET},
+            client=client,
+            budget=budget,
+            input_cost_per_million=2.0,
+            output_cost_per_million=4.0,
+        )
+        provider.submit([request])
+        provider.results("batch_rr")
+        provider.results("batch_rr")
+    assert budget.preflight_calls == 1
+    assert len(budget.records) == 1
+    assert budget.records[0] == {
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "cost_usd": pytest.approx((10 * 2.0 + 5 * 4.0) / 1_000_000),
+    }
+
+
+def test_anthropic_attach_resume_without_resubmit_and_ledger_usage(tmp_path: Path):
+    ledger = make_ledger(tmp_path)
+    try:
+        rows = [
+            {
+                "custom_id": "req-1",
+                "result": {
+                    "type": "succeeded",
+                    "message": {
+                        "id": "msg_1",
+                        "content": [{"type": "text", "text": "hi"}],
+                        "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 12, "output_tokens": 8},
+                    },
+                },
+            }
+        ]
+        seen: list[tuple[str, str]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((request.method, request.url.path))
+            if request.method == "GET" and request.url.path == "/v1/messages/batches/msgbatch_1":
+                return httpx.Response(
+                    200,
+                    json=anthropic_batch_payload(
+                        batch_id="msgbatch_1",
+                        processing_status="ended",
+                        counts={
+                            "processing": 0,
+                            "succeeded": 1,
+                            "errored": 0,
+                            "canceled": 0,
+                            "expired": 0,
+                        },
+                    ),
+                )
+            if (
+                request.method == "GET"
+                and request.url.path == "/v1/messages/batches/msgbatch_1/results"
+            ):
+                return httpx.Response(200, content=jsonl_bytes(rows))
+            raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+        with make_client(handler) as client:
+            provider = AnthropicBatchProvider(
+                model="claude-x",
+                environ={"ANTHROPIC_API_KEY": SECRET},
+                client=client,
+                ledger=ledger,
+                run_id="run-1",
+                node_name="node-anth",
+                input_cost_per_million=2.0,
+                output_cost_per_million=10.0,
+            )
+            job = provider.attach("msgbatch_1")
+            assert job.batch_id == "msgbatch_1"
+            assert provider.attached_batch_id == "msgbatch_1"
+            assert provider.get().status == "completed"
+            results = provider.results()
+            assert [result.custom_id for result in results] == ["req-1"]
+            assert results[0].usage == {
+                "prompt_tokens": 12,
+                "completion_tokens": 8,
+                "total_tokens": 20,
+            }
+            provider.results()
+
+        assert all(method != "POST" for method, _ in seen)
+        usage = ledger.list_usage("run-1")
+        assert len(usage) == 1
+        assert usage[0]["provider"] == "anthropic"
+        assert usage[0]["model"] == "claude-x"
+        assert usage[0]["prompt_tokens"] == 12
+        assert usage[0]["completion_tokens"] == 8
+        assert usage[0]["cost_usd"] == pytest.approx((12 * 2.0 + 8 * 10.0) / 1_000_000)
+        events = ledger.list_events("run-1", limit=None)
+        assert any(event["event_type"] == "batch_attached" for event in events)
+        assert len([event for event in events if event["event_type"] == "batch_completed"]) == 1
+    finally:
+        ledger.close()
+
+
+def test_gemini_attach_resume_without_resubmit_and_ledger_usage(tmp_path: Path):
+    ledger = make_ledger(tmp_path)
+    try:
+        completed_op = gemini_operation(
+            name="batches/123",
+            state="JOB_STATE_SUCCEEDED",
+            done=True,
+            response={
+                "inlinedResponses": [
+                    {
+                        "metadata": {"key": "req-1"},
+                        "response": {
+                            "candidates": [
+                                {
+                                    "content": {"parts": [{"text": "hello"}]},
+                                    "finishReason": "STOP",
+                                }
+                            ],
+                            "usageMetadata": {
+                                "promptTokenCount": 7,
+                                "candidatesTokenCount": 3,
+                                "totalTokenCount": 10,
+                            },
+                        },
+                    }
+                ]
+            },
+        )
+        seen: list[tuple[str, str]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((request.method, request.url.path))
+            if request.method == "GET" and request.url.path == "/v1beta/batches/123":
+                return httpx.Response(200, json=completed_op)
+            raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+        with make_client(handler) as client:
+            provider = GeminiBatchProvider(
+                model="gemini-test",
+                environ={"GEMINI_API_KEY": SECRET},
+                client=client,
+                ledger=ledger,
+                run_id="run-1",
+                node_name="node-gem",
+                input_cost_per_million=1.0,
+                output_cost_per_million=2.0,
+            )
+            job = provider.attach("123")
+            assert job.batch_id == "batches/123"
+            assert provider.batch_id == "batches/123"
+            assert provider.wait(timeout=1.0, poll_interval=0.1).status == "completed"
+            results = provider.results()
+            assert results[0].custom_id == "req-1"
+            assert results[0].content == "hello"
+            assert results[0].usage == {
+                "prompt_tokens": 7,
+                "completion_tokens": 3,
+                "total_tokens": 10,
+            }
+
+        assert all(method != "POST" for method, _ in seen)
+        usage = ledger.list_usage("run-1")
+        assert len(usage) == 1
+        assert usage[0]["provider"] == "gemini"
+        assert usage[0]["model"] == "gemini-test"
+        assert usage[0]["prompt_tokens"] == 7
+        assert usage[0]["completion_tokens"] == 3
+        assert usage[0]["cost_usd"] == pytest.approx((7 * 1.0 + 3 * 2.0) / 1_000_000)
+    finally:
+        ledger.close()
+
+
+def test_batch_executor_submit_wait_results_resume_cancel_and_context(tmp_path: Path):
+    ledger = make_ledger(tmp_path)
+    try:
+        rows = [openai_success_row("req-1", "exec", prompt_tokens=4, completion_tokens=2)]
+        state = {"status": "validating"}
+        seen: list[tuple[str, str]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((request.method, request.url.path))
+            if request.url.path == "/v1/files":
+                return httpx.Response(200, json={"id": "file-in"})
+            if request.method == "POST" and request.url.path == "/v1/batches":
+                return httpx.Response(
+                    200,
+                    json=openai_batch_payload(batch_id="batch_exec", status="validating"),
+                )
+            if request.method == "POST" and request.url.path == "/v1/batches/batch_exec/cancel":
+                return httpx.Response(
+                    200,
+                    json=openai_batch_payload(batch_id="batch_exec", status="cancelled"),
+                )
+            if request.method == "GET" and request.url.path == "/v1/batches/batch_exec":
+                return httpx.Response(
+                    200,
+                    json=openai_batch_payload(
+                        batch_id="batch_exec",
+                        status=state["status"],
+                        output_file_id="file-out" if state["status"] == "completed" else None,
+                    ),
+                )
+            if request.url.path == "/v1/files/file-out/content":
+                return httpx.Response(200, content=jsonl_bytes(rows))
+            raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+        request = BatchRequest("req-1", [{"role": "user", "content": "hi"}])
+        with make_client(handler) as client:
+            provider = OpenAIBatchProvider(
+                model="gpt-exec",
+                environ={"OPENAI_API_KEY": SECRET},
+                client=client,
+                input_cost_per_million=1.0,
+                output_cost_per_million=1.0,
+            )
+            executor = BatchExecutor(
+                provider, ledger=ledger, run_id="run-1", node_name="exec-node"
+            )
+            assert executor.ledger is ledger
+            assert provider.ledger is ledger
+            assert provider.run_id == "run-1"
+            assert provider.node_name == "exec-node"
+            assert "BatchExecutor" in repr(executor)
+
+            job = executor.submit(request)
+            assert job.batch_id == "batch_exec"
+            assert executor.batch_id == "batch_exec"
+
+            state["status"] = "completed"
+            waited = executor.wait(timeout=1.0, poll_interval=0.1)
+            assert waited.status == "completed"
+            results = executor.results()
+            assert [result.custom_id for result in results] == ["req-1"]
+
+            events = ledger.list_events("run-1", limit=None)
+            assert any(
+                event["event_type"] == "batch_submitted"
+                and event["node_name"] == "exec-node"
+                for event in events
+            )
+            usage = ledger.list_usage("run-1")
+            assert len(usage) == 1
+            assert usage[0]["node_name"] == "exec-node"
+
+            provider2 = OpenAIBatchProvider(
+                model="gpt-exec",
+                environ={"OPENAI_API_KEY": SECRET},
+                client=client,
+            )
+            executor2 = BatchExecutor(
+                provider2, ledger=ledger, run_id="run-1", node_name="exec-node"
+            )
+            resumed = executor2.resume()
+            assert resumed.batch_id == "batch_exec"
+            assert executor2.batch_id == "batch_exec"
+            assert executor2.get().status == "completed"
+            assert executor2.results() == results
+            assert len(ledger.list_usage("run-1")) == 1
+
+            canceled = executor2.cancel()
+            assert canceled.status == "canceled"
+
+        assert seen.count(("POST", "/v1/batches")) == 1
+        assert seen.count(("POST", "/v1/files")) == 1
+    finally:
+        ledger.close()
+
+
+def test_ledger_without_run_id_and_pricing_without_sinks_are_noops(tmp_path: Path):
+    ledger = make_ledger(tmp_path)
+    try:
+        rows = [openai_success_row("req-1", "ok", prompt_tokens=5, completion_tokens=2)]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET" and request.url.path == "/v1/batches/batch_noop":
+                return httpx.Response(
+                    200,
+                    json=openai_batch_payload(
+                        batch_id="batch_noop",
+                        status="completed",
+                        output_file_id="file-out",
+                    ),
+                )
+            if request.url.path == "/v1/files/file-out/content":
+                return httpx.Response(200, content=jsonl_bytes(rows))
+            raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+        with make_client(handler) as client:
+            provider = OpenAIBatchProvider(
+                model="gpt-x",
+                environ={"OPENAI_API_KEY": SECRET},
+                client=client,
+                ledger=ledger,
+                input_cost_per_million=2.0,
+                output_cost_per_million=4.0,
+            )
+            results = provider.results("batch_noop")
+            assert [result.custom_id for result in results] == ["req-1"]
+            assert provider.compute_cost(1_000_000, 0) == 2.0
+            assert provider.compute_cost(0, 1_000_000) == 4.0
+
+        assert ledger.list_usage("run-1") == []
+        assert ledger.list_events("run-1", limit=None) == []
+    finally:
+        ledger.close()
+
+    def no_sink_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/batches/batch_noop":
+            return httpx.Response(
+                200,
+                json=openai_batch_payload(
+                    batch_id="batch_noop",
+                    status="completed",
+                    output_file_id="file-out",
+                ),
+            )
+        if request.url.path == "/v1/files/file-out/content":
+            return httpx.Response(200, content=jsonl_bytes(rows))
+        raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+    with make_client(no_sink_handler) as client:
+        provider2 = OpenAIBatchProvider(
+            model="gpt-x",
+            environ={"OPENAI_API_KEY": SECRET},
+            client=client,
+            input_cost_per_million=2.0,
+            output_cost_per_million=4.0,
+        )
+        assert [r.custom_id for r in provider2.results("batch_noop")] == ["req-1"]

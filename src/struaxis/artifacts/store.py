@@ -9,7 +9,7 @@ import re
 import stat
 import tempfile
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -109,6 +109,203 @@ class ArtifactStore:
         if not is_valid_sha256(sha):
             raise ValueError(f"sha must be 64 lowercase hex characters, got {sha!r}")
         return self._cas_root / sha[:2] / sha
+
+    # -- inspection / garbage collection ------------------------------------
+
+    def _scan_cas_blobs(self) -> tuple[list[dict[str, Any]], int]:
+        """Return ``(blobs, ignored_entries)`` for valid CAS blob files.
+
+        Only regular, non-symlink files named by 64 lowercase hex characters
+        directly under a matching two-character prefix directory are treated as
+        CAS blobs. Temporary files, malformed names, nested directories and
+        symlinks are ignored (and never deleted).
+        """
+
+        blobs: list[dict[str, Any]] = []
+        ignored = 0
+        cas_root = self._cas_root
+        try:
+            root_is_dir = cas_root.is_dir() and not cas_root.is_symlink()
+        except OSError:
+            return blobs, ignored
+        if not root_is_dir:
+            return blobs, ignored
+        try:
+            with os.scandir(cas_root) as iterator:
+                prefix_entries = list(iterator)
+        except OSError:
+            return blobs, ignored
+
+        for prefix_entry in prefix_entries:
+            prefix = prefix_entry.name
+            if len(prefix) != 2 or any(ch not in "0123456789abcdef" for ch in prefix):
+                ignored += 1
+                continue
+            try:
+                if not prefix_entry.is_dir(follow_symlinks=False):
+                    ignored += 1
+                    continue
+            except OSError:
+                ignored += 1
+                continue
+            try:
+                with os.scandir(prefix_entry.path) as children:
+                    child_entries = list(children)
+            except OSError:
+                ignored += 1
+                continue
+            for child in child_entries:
+                name = child.name
+                try:
+                    is_regular = child.is_file(follow_symlinks=False)
+                except OSError:
+                    is_regular = False
+                if not is_regular or not is_valid_sha256(name) or name[:2] != prefix:
+                    ignored += 1
+                    continue
+                try:
+                    size = int(child.stat(follow_symlinks=False).st_size)
+                except OSError:
+                    ignored += 1
+                    continue
+                blobs.append(
+                    {
+                        "sha256": name,
+                        "size": size,
+                        "path": str(Path(child.path)),
+                    }
+                )
+        blobs.sort(key=lambda item: item["sha256"])
+        return blobs, ignored
+
+    def list_cas_blobs(self) -> list[dict[str, Any]]:
+        """List valid CAS blobs with ``sha256``, ``size`` and ``path`` fields."""
+
+        blobs, _ = self._scan_cas_blobs()
+        return [dict(blob) for blob in blobs]
+
+    def cas_stats(self) -> dict[str, Any]:
+        """Return counts and bytes for valid CAS blobs and ignored entries."""
+
+        blobs, ignored = self._scan_cas_blobs()
+        return {
+            "blobs": len(blobs),
+            "bytes": sum(int(blob["size"]) for blob in blobs),
+            "ignored": ignored,
+            "root": str(self._cas_root),
+        }
+
+    def verify_cas(self) -> dict[str, Any]:
+        """Verify every valid CAS blob matches its filename SHA-256 and size.
+
+        Unreadable or mismatched blobs are reported in ``corrupt`` without
+        raising, so callers can inspect partial damage.
+        """
+
+        blobs, ignored = self._scan_cas_blobs()
+        corrupt: list[dict[str, Any]] = []
+        for blob in blobs:
+            sha = blob["sha256"]
+            path = Path(blob["path"])
+            expected_size = int(blob["size"])
+            try:
+                actual_sha, actual_size = _hash_file_with_size(path)
+            except OSError as exc:
+                corrupt.append(
+                    {
+                        "sha256": sha,
+                        "path": str(path),
+                        "size": expected_size,
+                        "actual_sha256": None,
+                        "actual_size": None,
+                        "reason": f"unreadable: {exc}",
+                    }
+                )
+                continue
+            if actual_sha != sha or actual_size != expected_size:
+                corrupt.append(
+                    {
+                        "sha256": sha,
+                        "path": str(path),
+                        "size": expected_size,
+                        "actual_sha256": actual_sha,
+                        "actual_size": actual_size,
+                        "reason": "sha256/size mismatch",
+                    }
+                )
+        return {
+            "ok": not corrupt,
+            "checked": len(blobs),
+            "valid": len(blobs) - len(corrupt),
+            "corrupt": corrupt,
+            "corrupt_hashes": sorted(item["sha256"] for item in corrupt),
+            "ignored": ignored,
+        }
+
+    def garbage_collect(
+        self,
+        live_sha256: Iterable[str],
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Delete valid CAS blobs whose digest is not in ``live_sha256``.
+
+        Invalid or temporary entries are ignored and never deleted. With
+        ``dry_run=True`` nothing is removed; ``unreferenced`` /
+        ``unreferenced_bytes`` report what would be reclaimed while
+        ``deleted`` / ``freed_bytes`` stay zero.
+        """
+
+        if isinstance(live_sha256, str):
+            live = {live_sha256}
+        else:
+            live = {item for item in live_sha256 if isinstance(item, str)}
+
+        with self._lock:
+            blobs, ignored = self._scan_cas_blobs()
+            kept = 0
+            candidates: list[dict[str, Any]] = []
+            for blob in blobs:
+                if blob["sha256"] in live:
+                    kept += 1
+                else:
+                    candidates.append(blob)
+
+            unreferenced_bytes = sum(int(blob["size"]) for blob in candidates)
+            deleted_hashes: list[str] = []
+            freed_bytes = 0
+            errors: list[dict[str, str]] = []
+            prefixes: set[str] = set()
+            if not dry_run:
+                for blob in candidates:
+                    sha = blob["sha256"]
+                    path = Path(blob["path"])
+                    try:
+                        path.unlink()
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        errors.append({"sha256": sha, "path": str(path), "error": str(exc)})
+                        continue
+                    deleted_hashes.append(sha)
+                    freed_bytes += int(blob["size"])
+                    prefixes.add(sha[:2])
+                for prefix in sorted(prefixes):
+                    with contextlib.suppress(OSError):
+                        (self._cas_root / prefix).rmdir()
+            return {
+                "dry_run": bool(dry_run),
+                "scanned": len(blobs),
+                "kept": kept,
+                "unreferenced": len(candidates),
+                "deleted": len(deleted_hashes),
+                "freed_bytes": freed_bytes,
+                "unreferenced_bytes": unreferenced_bytes,
+                "ignored": ignored,
+                "deleted_hashes": sorted(deleted_hashes),
+                "unreferenced_hashes": sorted(blob["sha256"] for blob in candidates),
+                "errors": errors,
+            }
 
     # -- writing ------------------------------------------------------------
 

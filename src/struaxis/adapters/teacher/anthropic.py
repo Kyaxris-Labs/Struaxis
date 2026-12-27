@@ -10,6 +10,7 @@ from struaxis.adapters.teacher.openai_compatible import (
     TeacherResponseError,
     _BaseTeacher,
     _decode_response_json,
+    _prompt_cache_usage,
     _provider_config,
     _TeacherRequestError,
     _token_int,
@@ -163,6 +164,7 @@ class AnthropicTeacher(_BaseTeacher):
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
         }
+        usage.update(_prompt_cache_usage(raw_usage))
         raw_stop = data.get("stop_reason")
         finish_reason = raw_stop if isinstance(raw_stop, str) else None
         return "".join(texts), model, usage, finish_reason

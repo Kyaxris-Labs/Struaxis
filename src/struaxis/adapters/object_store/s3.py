@@ -6,9 +6,12 @@ import hashlib
 import hmac
 import math
 import os
+import re
+import tempfile
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,6 +33,10 @@ EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _MAX_ERROR_BODY_CHARS = 500
 _RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 _MAX_BACKOFF_SECONDS = 30.0
+_MIN_PART_SIZE = 5 * 1024 * 1024
+_DEFAULT_MULTIPART_THRESHOLD = 8 * 1024 * 1024
+_DEFAULT_PART_SIZE = 8 * 1024 * 1024
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
 
 
 def _load_httpx() -> Any:
@@ -204,6 +211,22 @@ def _validate_positive_float(value: object, name: str) -> float:
     return result
 
 
+def _validate_positive_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _clean_content_type(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("content_type must be a non-empty string or None")
+    if "\r" in value or "\n" in value:
+        raise ValueError("content_type must not contain newline characters")
+    return value.strip()
+
+
 def _validate_prefix(prefix: object) -> str:
     if not isinstance(prefix, str):
         raise ValueError("prefix must be a string")
@@ -234,6 +257,8 @@ class S3Config:
     path_style: bool = True
     timeout: float = 60.0
     now: Callable[[], datetime] | None = None
+    multipart_threshold: int = _DEFAULT_MULTIPART_THRESHOLD
+    part_size: int = _DEFAULT_PART_SIZE
 
     def __post_init__(self) -> None:
         bucket = _validated_text(self.bucket, "bucket")
@@ -257,6 +282,10 @@ class S3Config:
         timeout = _validate_positive_float(self.timeout, "timeout")
         if self.now is not None and not callable(self.now):
             raise ValueError("now must be callable or None")
+        threshold = _validate_positive_int(self.multipart_threshold, "multipart_threshold")
+        size = _validate_positive_int(self.part_size, "part_size")
+        if size < _MIN_PART_SIZE:
+            raise ValueError("part_size must be at least 5 MiB (5242880 bytes)")
 
         object.__setattr__(self, "bucket", bucket)
         object.__setattr__(self, "region", region)
@@ -266,6 +295,8 @@ class S3Config:
         object.__setattr__(self, "session_token_env", session_token_env)
         object.__setattr__(self, "prefix", prefix)
         object.__setattr__(self, "timeout", timeout)
+        object.__setattr__(self, "multipart_threshold", threshold)
+        object.__setattr__(self, "part_size", size)
 
     def __repr__(self) -> str:
         return (
@@ -275,7 +306,9 @@ class S3Config:
             f"secret_key_env={self.secret_key_env!r}, "
             f"session_token_env={self.session_token_env!r}, "
             f"prefix={self.prefix!r}, path_style={self.path_style!r}, "
-            f"timeout={self.timeout!r})"
+            f"timeout={self.timeout!r}, "
+            f"multipart_threshold={self.multipart_threshold!r}, "
+            f"part_size={self.part_size!r})"
         )
 
 
@@ -399,6 +432,8 @@ class S3ObjectStore:
         *,
         max_retries: int = 0,
         max_pages: int = 1000,
+        multipart_threshold: int | None = None,
+        part_size: int | None = None,
         environ: Mapping[str, str] | None = None,
     ) -> None:
         if not isinstance(config, S3Config):
@@ -417,8 +452,19 @@ class S3ObjectStore:
             raise ValueError("max_retries must be an integer >= 0")
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1:
             raise ValueError("max_pages must be a positive integer")
+        threshold = _validate_positive_int(
+            config.multipart_threshold if multipart_threshold is None else multipart_threshold,
+            "multipart_threshold",
+        )
+        size = _validate_positive_int(
+            config.part_size if part_size is None else part_size, "part_size"
+        )
+        if size < _MIN_PART_SIZE:
+            raise ValueError("part_size must be at least 5 MiB (5242880 bytes)")
 
         self.config = config
+        self.multipart_threshold = threshold
+        self.part_size = size
         self._client = client
         self._owns_client = False
         self._environ = environ
@@ -433,7 +479,9 @@ class S3ObjectStore:
             f"endpoint_url={config.endpoint_url!r}, prefix={config.prefix!r}, "
             f"access_key_env={config.access_key_env!r}, "
             f"secret_key_env={config.secret_key_env!r}, "
-            f"session_token_env={config.session_token_env!r})"
+            f"session_token_env={config.session_token_env!r}, "
+            f"multipart_threshold={self.multipart_threshold!r}, "
+            f"part_size={self.part_size!r})"
         )
 
     @property
@@ -545,10 +593,96 @@ class S3ObjectStore:
         types = self._httpx_types()
         return types is not None and isinstance(exc, types[1])
 
-    def _sleep_for_retry(self, attempt: int) -> None:
-        delay = min(_MAX_BACKOFF_SECONDS, 0.5 * (2 ** min(attempt, 20)))
+    @staticmethod
+    def _retry_after_seconds(response: Any) -> float | None:
+        headers = getattr(response, "headers", None)
+        if headers is None:
+            return None
+        raw: Any = None
+        for name in ("retry-after", "Retry-After"):
+            try:
+                candidate = headers.get(name)
+            except Exception:
+                candidate = None
+            if candidate is not None:
+                raw = candidate
+                break
+        if raw is None:
+            return None
+        try:
+            value = float(str(raw).strip())
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(value) or value < 0:
+            return None
+        return value
+
+    def _sleep_for_retry(self, attempt: int, response: Any = None) -> None:
+        retry_after = self._retry_after_seconds(response) if response is not None else None
+        if retry_after is not None:
+            delay = retry_after
+        else:
+            delay = min(_MAX_BACKOFF_SECONDS, 0.5 * (2 ** min(attempt, 20)))
         sleep_fn = self._sleep if self._sleep is not None else time.sleep
         sleep_fn(delay)
+
+    def _available_secrets(self) -> tuple[str, ...]:
+        try:
+            environ = os.environ if self._environ is None else self._environ
+            values: list[str] = []
+            for name in (
+                self.config.access_key_env,
+                self.config.secret_key_env,
+                self.config.session_token_env,
+            ):
+                raw = environ.get(name)
+                if isinstance(raw, str) and raw.strip():
+                    values.append(raw.strip())
+            return tuple(values)
+        except Exception:
+            return ()
+
+    def _prepare_signed_request(
+        self,
+        method: str,
+        *,
+        full_key: str | None,
+        query: Sequence[tuple[str, str]] | None,
+        body: bytes | None,
+        content_type: str | None,
+        extra_headers: Mapping[str, str] | None,
+        access_key: str,
+        secret_key: str,
+        session_token: str | None,
+    ) -> tuple[str, dict[str, str], bytes, tuple[str, ...]]:
+        url, host, raw_path = self._build_target(full_key)
+        canonical_query = canonical_query_string(query)
+        if canonical_query:
+            url = f"{url}?{canonical_query}"
+        payload = b"" if body is None else body
+        payload_hash = hashlib.sha256(payload).hexdigest()
+        now = self._now()
+        signed = sigv4_headers(
+            method=method,
+            path=raw_path,
+            host=host,
+            query=query,
+            headers=extra_headers,
+            payload_hash=payload_hash,
+            region=self.config.region,
+            access_key=access_key,
+            secret_key=secret_key,
+            session_token=session_token,
+            now=now,
+        )
+        signature = signed["authorization"].rsplit("Signature=", 1)[-1]
+        secrets = self._secret_values(access_key, secret_key, session_token, signature)
+        request_headers = dict(signed)
+        if content_type is not None:
+            request_headers["content-type"] = content_type
+        if body is not None:
+            request_headers["content-length"] = str(len(payload))
+        return url, request_headers, payload, secrets
 
     def _error_for_response(
         self,
@@ -579,36 +713,24 @@ class S3ObjectStore:
         query: Sequence[tuple[str, str]] | None = None,
         body: bytes | None = None,
         content_type: str | None = None,
+        extra_headers: Mapping[str, str] | None = None,
     ) -> Any:
         client = self._ensure_client()
         access_key, secret_key, session_token = self._read_credentials()
-        url, host, raw_path = self._build_target(full_key)
-        canonical_query = canonical_query_string(query)
-        if canonical_query:
-            url = f"{url}?{canonical_query}"
-        payload = b"" if body is None else body
-        payload_hash = hashlib.sha256(payload).hexdigest()
 
         attempt = 0
         while True:
-            now = self._now()
-            signed = sigv4_headers(
-                method=method,
-                path=raw_path,
-                host=host,
+            url, request_headers, payload, secrets = self._prepare_signed_request(
+                method,
+                full_key=full_key,
                 query=query,
-                payload_hash=payload_hash,
-                region=self.config.region,
+                body=body,
+                content_type=content_type,
+                extra_headers=extra_headers,
                 access_key=access_key,
                 secret_key=secret_key,
                 session_token=session_token,
-                now=now,
             )
-            signature = signed["authorization"].rsplit("Signature=", 1)[-1]
-            secrets = self._secret_values(access_key, secret_key, session_token, signature)
-            request_headers = dict(signed)
-            if content_type is not None:
-                request_headers["content-type"] = content_type
             request_kwargs: dict[str, Any] = {
                 "headers": request_headers,
                 "timeout": self.config.timeout,
@@ -647,7 +769,7 @@ class S3ObjectStore:
             if 200 <= status < 300:
                 return response
             if status in _RETRYABLE_STATUSES and attempt < self._max_retries:
-                self._sleep_for_retry(attempt)
+                self._sleep_for_retry(attempt, response)
                 attempt += 1
                 continue
             raise self._error_for_response(method, target_label, response, secrets)
@@ -672,12 +794,7 @@ class S3ObjectStore:
         if not isinstance(data, (bytes, bytearray, memoryview)):
             raise TypeError("data must be bytes-like (bytes, bytearray or memoryview)")
         body = bytes(data)
-        if content_type is not None:
-            if not isinstance(content_type, str) or not content_type.strip():
-                raise ValueError("content_type must be a non-empty string or None")
-            if "\r" in content_type or "\n" in content_type:
-                raise ValueError("content_type must not contain newline characters")
-            content_type = content_type.strip()
+        content_type = _clean_content_type(content_type)
         full_key = self._full_key(cleaned)
         self._request(
             "PUT",
@@ -687,12 +804,151 @@ class S3ObjectStore:
             content_type=content_type,
         )
 
-    def put_file(self, key: str, path: str | os.PathLike[str]) -> None:
-        """Read a local file and store its bytes at ``key``."""
+    @staticmethod
+    def _parse_upload_id(response: Any) -> str:
+        status = getattr(response, "status_code", None)
+        body = _response_bytes(response)
+        try:
+            root = ET.fromstring(body)
+        except ET.ParseError:
+            raise ObjectStoreError(
+                "S3 CreateMultipartUpload response was not valid XML", status_code=status
+            ) from None
+        upload_id = _find_descendant_text(root, "UploadId")
+        if not isinstance(upload_id, str) or not upload_id.strip():
+            raise ObjectStoreError(
+                "S3 CreateMultipartUpload response is missing UploadId", status_code=status
+            )
+        return upload_id.strip()
+
+    @staticmethod
+    def _upload_part_etag(response: Any) -> str:
+        headers = getattr(response, "headers", {})
+        raw: Any = None
+        for name in ("etag", "ETag"):
+            try:
+                candidate = headers.get(name)
+            except Exception:
+                candidate = None
+            if candidate is not None:
+                raw = candidate
+                break
+        if not isinstance(raw, str) or not raw.strip():
+            raise ObjectStoreError(
+                "S3 UploadPart response is missing ETag",
+                status_code=getattr(response, "status_code", None),
+            )
+        etag = raw.strip()
+        if not (len(etag) >= 2 and etag.startswith('"') and etag.endswith('"')):
+            etag = f'"{etag}"'
+        return etag
+
+    @staticmethod
+    def _complete_multipart_xml(parts: Sequence[tuple[int, str]]) -> bytes:
+        root = ET.Element("CompleteMultipartUpload")
+        for part_number, etag in parts:
+            part = ET.SubElement(root, "Part")
+            ET.SubElement(part, "PartNumber").text = str(part_number)
+            ET.SubElement(part, "ETag").text = etag
+        return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+    def put_file(
+        self,
+        key: str,
+        path: str | os.PathLike[str],
+        *,
+        content_type: str | None = None,
+    ) -> None:
+        """Store a local file at ``key`` using single PUT or multipart upload.
+
+        Files smaller than ``multipart_threshold`` are read whole and sent with
+        one PUT. Larger files are uploaded in ``part_size`` chunks through the
+        S3 multipart API without loading the entire file into memory.
+        """
 
         cleaned = _clean_key(key)
-        data = Path(path).read_bytes()
-        self.put_bytes(cleaned, data)
+        content_type = _clean_content_type(content_type)
+        source = Path(path)
+        size = source.stat().st_size
+        if size < self.multipart_threshold:
+            data = source.read_bytes()
+            self.put_bytes(cleaned, data, content_type=content_type)
+            return
+
+        full_key = self._full_key(cleaned)
+        target_label = self._object_target(full_key)
+        create_response = self._request(
+            "POST",
+            full_key=full_key,
+            target_label=target_label,
+            query=[("uploads", "")],
+            content_type=content_type,
+        )
+        upload_id = self._parse_upload_id(create_response)
+        parts: list[tuple[int, str]] = []
+        try:
+            with source.open("rb") as handle:
+                part_number = 1
+                while True:
+                    chunk = handle.read(self.part_size)
+                    if not chunk:
+                        break
+                    part_response = self._request(
+                        "PUT",
+                        full_key=full_key,
+                        target_label=target_label,
+                        query=[
+                            ("partNumber", str(part_number)),
+                            ("uploadId", upload_id),
+                        ],
+                        body=chunk,
+                    )
+                    etag = self._upload_part_etag(part_response)
+                    parts.append((part_number, etag))
+                    part_number += 1
+            if not parts:
+                raise ObjectStoreError(
+                    "S3 multipart upload requires at least one part", status_code=None
+                )
+            complete_body = self._complete_multipart_xml(parts)
+            complete_response = self._request(
+                "POST",
+                full_key=full_key,
+                target_label=target_label,
+                query=[("uploadId", upload_id)],
+                body=complete_body,
+                content_type="application/xml",
+            )
+            self._raise_embedded_complete_error(complete_response)
+        except BaseException:
+            with suppress(Exception):
+                self._request(
+                    "DELETE",
+                    full_key=full_key,
+                    target_label=target_label,
+                    query=[("uploadId", upload_id)],
+                )
+            raise
+
+    def _raise_embedded_complete_error(self, response: Any) -> None:
+        body = _response_bytes(response)
+        if not body.strip():
+            return
+        try:
+            root = ET.fromstring(body)
+        except ET.ParseError:
+            return
+        if _local_name(root.tag) != "Error":
+            return
+        status = getattr(response, "status_code", None)
+        secrets = self._available_secrets()
+        code, detail = _parse_error_payload(response, secrets)
+        message = "S3 CompleteMultipartUpload failed"
+        if code:
+            message += f": {code}"
+        if detail:
+            message += f": {detail}"
+        raise ObjectStoreError(message, status, code, secrets=secrets)
 
     def get_bytes(self, key: str) -> bytes:
         """Return the object bytes at ``key``."""
@@ -711,13 +967,278 @@ class S3ObjectStore:
             return content.encode("utf-8")
         return b""
 
-    def get_file(self, key: str, path: str | os.PathLike[str]) -> None:
-        """Download the object at ``key`` to ``path``, creating parent directories."""
+    def get_range(self, key: str, start: int, end: int) -> bytes:
+        """Return inclusive byte range ``start..end`` of the object at ``key``.
 
-        data = self.get_bytes(key)
-        target = Path(path)
+        Sends a signed ``Range: bytes=start-end`` request and verifies the
+        response is ``206 Partial Content`` with a matching ``Content-Range``
+        header and body length.
+        """
+
+        cleaned = _clean_key(key)
+        for name, value in (("start", start), ("end", end)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
+        if end < start:
+            raise ValueError("end must be greater than or equal to start")
+        full_key = self._full_key(cleaned)
+        target_label = self._object_target(full_key)
+        response = self._request(
+            "GET",
+            full_key=full_key,
+            target_label=target_label,
+            extra_headers={"range": f"bytes={start}-{end}"},
+        )
+        status = int(getattr(response, "status_code", 0))
+        secrets = self._available_secrets()
+        if status != 206:
+            raise ObjectStoreError(
+                f"S3 range request for {target_label} returned HTTP {status}, "
+                "expected 206 Partial Content",
+                status_code=status,
+                secrets=secrets,
+            )
+        headers = getattr(response, "headers", {})
+        raw_range: Any = None
+        for name in ("content-range", "Content-Range"):
+            try:
+                candidate = headers.get(name)
+            except Exception:
+                candidate = None
+            if candidate is not None:
+                raw_range = candidate
+                break
+        if not isinstance(raw_range, str):
+            raise ObjectStoreError(
+                f"S3 range response for {target_label} is missing Content-Range",
+                status_code=status,
+                secrets=secrets,
+            )
+        match = _CONTENT_RANGE_RE.match(raw_range.strip())
+        if match is None:
+            raise ObjectStoreError(
+                f"S3 range response for {target_label} has an invalid Content-Range header",
+                status_code=status,
+                secrets=secrets,
+            )
+        resp_start = int(match.group(1))
+        resp_end = int(match.group(2))
+        total_text = match.group(3)
+        if resp_start != start or resp_end < resp_start or resp_end > end:
+            raise ObjectStoreError(
+                f"S3 range response for {target_label} returned bytes "
+                f"{resp_start}-{resp_end}, requested {start}-{end}",
+                status_code=status,
+                secrets=secrets,
+            )
+        if total_text != "*":
+            total = int(total_text)
+            if resp_end >= total or start >= total:
+                raise ObjectStoreError(
+                    f"S3 range response for {target_label} is outside the object size",
+                    status_code=status,
+                    secrets=secrets,
+                )
+        content = getattr(response, "content", b"")
+        if isinstance(content, str):
+            content_bytes = content.encode("utf-8")
+        elif isinstance(content, (bytes, bytearray, memoryview)):
+            content_bytes = bytes(content)
+        else:
+            content_bytes = b""
+        expected_length = resp_end - resp_start + 1
+        if len(content_bytes) != expected_length:
+            raise ObjectStoreError(
+                f"S3 range response for {target_label} returned {len(content_bytes)} bytes, "
+                f"Content-Range describes {expected_length}",
+                status_code=status,
+                secrets=secrets,
+            )
+        return content_bytes
+
+    @contextmanager
+    def _stream_request(
+        self,
+        method: str,
+        *,
+        full_key: str | None,
+        target_label: str,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> Iterator[tuple[Any, tuple[str, ...]]]:
+        client = self._ensure_client()
+        stream_fn = getattr(client, "stream", None)
+        if not callable(stream_fn):
+            fallback_response = self._request(
+                method,
+                full_key=full_key,
+                target_label=target_label,
+                extra_headers=extra_headers,
+            )
+            yield fallback_response, self._available_secrets()
+            return
+        access_key, secret_key, session_token = self._read_credentials()
+        attempt = 0
+        while True:
+            url, request_headers, _, secrets = self._prepare_signed_request(
+                method,
+                full_key=full_key,
+                query=None,
+                body=None,
+                content_type=None,
+                extra_headers=extra_headers,
+                access_key=access_key,
+                secret_key=secret_key,
+                session_token=session_token,
+            )
+            caught: BaseException | None = None
+            stack = ExitStack()
+            response: Any = None
+            try:
+                stream_result = stream_fn(
+                    method,
+                    url,
+                    headers=request_headers,
+                    timeout=self.config.timeout,
+                )
+                if hasattr(stream_result, "__enter__"):
+                    response = stack.enter_context(stream_result)
+                else:
+                    response = stream_result
+            except Exception as exc:
+                caught = exc
+            if caught is not None:
+                stack.close()
+                error_name = type(caught).__name__
+                if self._is_timeout_exception(caught) or self._is_http_exception(caught):
+                    if attempt < self._max_retries:
+                        self._sleep_for_retry(attempt)
+                        attempt += 1
+                        continue
+                    message = redact_text(
+                        f"S3 request failed for {method} {target_label}: "
+                        f"{error_name}: {caught}",
+                        secrets,
+                    )
+                    if self._is_timeout_exception(caught):
+                        raise ObjectStoreTimeoutError(
+                            message, status_code=None, code=None, secrets=secrets
+                        )
+                    raise ObjectStoreError(message, status_code=None, code=None, secrets=secrets)
+                raise caught
+            status = int(getattr(response, "status_code", 0))
+            if 200 <= status < 300:
+                try:
+                    yield response, secrets
+                finally:
+                    stack.close()
+                return
+            if status in _RETRYABLE_STATUSES and attempt < self._max_retries:
+                stack.close()
+                self._sleep_for_retry(attempt, response)
+                attempt += 1
+                continue
+            try:
+                read_method = getattr(response, "read", None)
+                if callable(read_method):
+                    read_method()
+                error = self._error_for_response(method, target_label, response, secrets)
+            finally:
+                stack.close()
+            raise error
+
+    @staticmethod
+    def _iter_response_chunks(response: Any) -> Iterator[bytes]:
+        iter_bytes = getattr(response, "iter_bytes", None)
+        if callable(iter_bytes):
+            for chunk in iter_bytes():
+                if isinstance(chunk, str):
+                    yield chunk.encode("utf-8")
+                elif isinstance(chunk, (bytes, bytearray, memoryview)):
+                    yield bytes(chunk)
+            return
+        content: Any = None
+        try:
+            content = response.content
+        except Exception:
+            content = None
+        if isinstance(content, (bytes, bytearray, memoryview)):
+            yield bytes(content)
+            return
+        if isinstance(content, str):
+            yield content.encode("utf-8")
+            return
+        read_method = getattr(response, "read", None)
+        if callable(read_method):
+            data = read_method()
+            if isinstance(data, (bytes, bytearray, memoryview)):
+                yield bytes(data)
+            elif isinstance(data, str):
+                yield data.encode("utf-8")
+
+    def _write_atomic(self, target: Path, chunks: Iterator[bytes]) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+        fd, temp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+        )
+        temp_path: Path | None = Path(temp_name)
+        closed = False
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                closed = True
+                for chunk in chunks:
+                    if chunk:
+                        handle.write(chunk)
+            assert temp_path is not None
+            os.replace(temp_path, target)
+            temp_path = None
+        finally:
+            if not closed:
+                with suppress(OSError):
+                    os.close(fd)
+            if temp_path is not None:
+                with suppress(OSError):
+                    temp_path.unlink()
+
+    def get_file(self, key: str, path: str | os.PathLike[str]) -> None:
+        """Download the object at ``key`` to ``path``, creating parent directories.
+
+        Uses a streaming response when the HTTP client exposes ``stream()`` and
+        writes to a temporary file in the destination directory before atomically
+        replacing ``path``. Clients without ``stream()`` fall back to the
+        whole-bytes request path.
+        """
+
+        cleaned = _clean_key(key)
+        full_key = self._full_key(cleaned)
+        target = Path(path)
+        client = self._ensure_client()
+        if not callable(getattr(client, "stream", None)):
+            data = self.get_bytes(cleaned)
+            self._write_atomic(target, iter([data]))
+            return
+        target_label = self._object_target(full_key)
+        with self._stream_request(
+            "GET", full_key=full_key, target_label=target_label
+        ) as (response, secrets):
+            def chunks() -> Iterator[bytes]:
+                try:
+                    yield from self._iter_response_chunks(response)
+                except Exception as exc:
+                    if self._is_timeout_exception(exc) or self._is_http_exception(exc):
+                        message = redact_text(
+                            f"S3 request failed for GET {target_label}: "
+                            f"{type(exc).__name__}: {exc}",
+                            secrets,
+                        )
+                        if self._is_timeout_exception(exc):
+                            raise ObjectStoreTimeoutError(
+                                message, status_code=None, code=None, secrets=secrets
+                            ) from None
+                        raise ObjectStoreError(
+                            message, status_code=None, code=None, secrets=secrets
+                        ) from None
+                    raise
+            self._write_atomic(target, chunks())
 
     def head(self, key: str) -> ObjectInfo:
         """Return object metadata; raises ``ObjectNotFoundError`` when absent."""

@@ -1,0 +1,22 @@
+site_name: Struaxis
+site_description: Local-first, adapter-driven DAG runtime for AI data, training and GPU workflows
+repo_url: https://github.com/Kyaxris-Labs/Struaxis
+repo_name: Kyaxris-Labs/Struaxis
+edit_uri: edit/main/docs/
+docs_dir: docs
+
+theme:
+  name: readthedocs
+
+nav:
+  - Home: index.md
+  - Quickstart: quickstart.md
+  - Recipes: recipes.md
+  - Design: design.md
+  - Adapters: adapters.md
+  - Examples: examples.md
+
+markdown_extensions:
+  - admonition
+  - tables
+  - fenced_code

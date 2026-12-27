@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import glob
 import hashlib
 import json
 import logging
@@ -27,6 +28,7 @@ from struaxis.artifacts.refs import (
     canonical_json_bytes,
     hash_json,
     sha256_bytes,
+    sha256_file,
 )
 from struaxis.artifacts.store import ArtifactStore
 from struaxis.config import deep_merge, select_config
@@ -36,16 +38,19 @@ from struaxis.core.errors import (
     CancelledError,
     DagValidationError,
     NodeExecutionError,
+    NodeTimeoutError,
     RetryableError,
     StruaxisError,
 )
-from struaxis.core.node import NodeSpec
+from struaxis.core.node import MapNodeSpec, NodeSpec
 from struaxis.core.pipeline import Pipeline
 from struaxis.core.types import TypeKind
 from struaxis.ledger.store import Ledger
 from struaxis.redaction import redact_text, redact_value
+from struaxis.runtime.map_runner import MAP_ITEM_CACHE_SCHEMA, run_map_items
 
 _SAFE_SLUG = re.compile(r"[^A-Za-z0-9_.-]+")
+CACHE_SCHEMA = "struaxis-node-v2"
 
 
 def _slug(name: str) -> str:
@@ -108,6 +113,28 @@ def _encode_worker_input(value: Any) -> dict[str, Any]:
     except (TypeError, ValueError) as exc:
         raise NodeExecutionError(f"node input is not JSON-serializable for worker: {exc}") from exc
     return {"kind": "value", "data": value}
+
+
+def _normalize_node_selection(label: str, values: Iterable[str]) -> tuple[str, ...]:
+    if isinstance(values, str):
+        raise DagValidationError(
+            f"{label} must be an iterable of node names, not a single string"
+        )
+    try:
+        raw = list(values)
+    except TypeError as exc:
+        raise DagValidationError(f"{label} must be an iterable of node names") from exc
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in raw:
+        if not isinstance(value, str) or not value.strip():
+            raise DagValidationError(
+                f"{label} entries must be non-empty node names, got {value!r}"
+            )
+        if value not in seen:
+            seen.add(value)
+            result.append(value)
+    return tuple(result)
 
 
 @dataclass
@@ -181,6 +208,7 @@ class Engine:
         sleep: Callable[[float], None] = time.sleep,
         jitter: Callable[[], float] = random.random,
         executors: Mapping[str, Any] | None = None,
+        environ: Mapping[str, str] | None = None,
     ) -> None:
         self.home = Path(home).expanduser().resolve()
         self.workspace = Path(workspace).expanduser().resolve()
@@ -198,6 +226,7 @@ class Engine:
         self._sleep = sleep
         self._jitter = jitter
         self._executors = dict(executors or {})
+        self._environ: Mapping[str, str] = environ if environ is not None else os.environ
         self._active_cancels: dict[str, CancelToken] = {}
         self._active_lock = threading.Lock()
 
@@ -221,13 +250,97 @@ class Engine:
         token.cancel(reason)
         return True
 
-    def cache_key(
+    # ------------------------------------------------------------------
+    # Cache dependency resolution and explain
+    # ------------------------------------------------------------------
+    def _display_workspace_path(self, path: Path, fallback: str) -> str:
+        try:
+            relative = path.resolve().relative_to(self.workspace)
+            return relative.as_posix()
+        except (OSError, ValueError):
+            return fallback
+
+    def _file_dependency_entry(self, path: Path, display_path: str) -> dict[str, Any]:
+        digest: str | None = None
+        missing = True
+        try:
+            if path.is_file():
+                digest = sha256_file(path)
+                missing = False
+        except (OSError, ValueError):
+            digest = None
+            missing = True
+        return {"path": display_path, "sha256": digest, "missing": missing}
+
+    def _resolve_file_patterns(self, patterns: Sequence[str]) -> list[dict[str, Any]]:
+        entries: list[dict[str, Any]] = []
+        for raw_pattern in patterns:
+            pattern = str(raw_pattern)
+            if glob.has_magic(pattern):
+                matches: list[tuple[Path, str]] = []
+                try:
+                    if os.path.isabs(pattern):
+                        for match in glob.glob(pattern, recursive=True):
+                            path = Path(match)
+                            display = self._display_workspace_path(
+                                path, Path(match).as_posix()
+                            )
+                            matches.append((path, display))
+                    else:
+                        for match in glob.glob(
+                            pattern, root_dir=str(self.workspace), recursive=True
+                        ):
+                            path = self.workspace / match
+                            display = self._display_workspace_path(
+                                path, Path(match).as_posix()
+                            )
+                            matches.append((path, display))
+                except (OSError, ValueError):
+                    matches = []
+                matches.sort(key=lambda item: item[1])
+                if not matches:
+                    entries.append(
+                        {
+                            "path": Path(pattern).as_posix(),
+                            "sha256": None,
+                            "missing": True,
+                        }
+                    )
+                else:
+                    for path, display in matches:
+                        entries.append(self._file_dependency_entry(path, display))
+                continue
+            path = Path(pattern).expanduser()
+            target = path if path.is_absolute() else self.workspace / path
+            display = self._display_workspace_path(target, Path(pattern).as_posix())
+            entries.append(self._file_dependency_entry(target, display))
+        return entries
+
+    def _resolve_env_keys(self, env_keys: Sequence[str]) -> list[dict[str, Any]]:
+        entries: list[dict[str, Any]] = []
+        for key in env_keys:
+            present = key in self._environ and self._environ[key] is not None
+            digest: str | None = None
+            if present:
+                raw_value = str(self._environ[key])
+                digest = sha256_bytes(
+                    raw_value.encode("utf-8", errors="surrogatepass")
+                )
+            entries.append({"name": key, "present": present, "sha256": digest})
+        return entries
+
+    def _dependency_components(self, node_spec: NodeSpec) -> dict[str, Any]:
+        return {
+            "source_files": self._resolve_file_patterns(node_spec.source_files),
+            "config_files": self._resolve_file_patterns(node_spec.config_files),
+            "env_keys": self._resolve_env_keys(node_spec.env_keys),
+        }
+
+    def _inputs_cache_part(
         self,
         node_spec: NodeSpec,
-        *,
-        config: Mapping[str, Any],
         resolved_inputs: Mapping[str, Any],
-    ) -> str:
+    ) -> dict[str, Any]:
         inputs_part: dict[str, Any] = {}
         for name in node_spec.inputs:
             value = resolved_inputs[name]
@@ -239,17 +352,190 @@ class Engine:
                 }
             else:
                 inputs_part[name] = {"kind": "value", "sha256": hash_json(value)}
-        payload = {
-            "schema": "struaxis-node-v1",
+        return inputs_part
+
+    def _cache_payload(
+        self,
+        node_spec: NodeSpec,
+        *,
+        config: Mapping[str, Any],
+        inputs_part: Mapping[str, Any],
+        deps: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "schema": CACHE_SCHEMA,
             "name": node_spec.name,
             "version": str(node_spec.version),
             "source": str(node_spec.source_fingerprint),
+            "source_files": deps["source_files"],
+            "config_files": deps["config_files"],
+            "env_keys": deps["env_keys"],
             "config": select_config(config, node_spec.config_keys),
             "inputs": inputs_part,
             "executor": str(node_spec.executor),
             "executor_options": {},
+            "timeout_seconds": node_spec.timeout_seconds,
         }
+        if isinstance(node_spec, MapNodeSpec):
+            payload["map"] = {
+                "items_input": node_spec.items_input,
+                "results_output": node_spec.results_output,
+            }
+        return payload
+
+    def cache_key(
+        self,
+        node_spec: NodeSpec,
+        *,
+        config: Mapping[str, Any],
+        resolved_inputs: Mapping[str, Any],
+    ) -> str:
+        inputs_part = self._inputs_cache_part(node_spec, resolved_inputs)
+        deps = self._dependency_components(node_spec)
+        payload = self._cache_payload(
+            node_spec, config=config, inputs_part=inputs_part, deps=deps
+        )
         return sha256_bytes(canonical_json_bytes(payload))
+
+    def explain(
+        self,
+        pipeline: Pipeline,
+        node_name: str,
+        *,
+        inputs: Mapping[str, Any] | None = None,
+        config: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Explain a node's cache key and dependency components without executing.
+
+        Pipeline inputs are validated/prepared with the same rules as
+        :meth:`run`. Inputs bound to upstream node outputs are reported as
+        pending and make ``cache_key`` ``None`` with a short ``reason``; no
+        upstream node is executed. Secret config values are redacted and raw
+        environment values are never included (only presence and SHA-256).
+        """
+
+        pipeline.validate()
+        nodes = _pipeline_nodes(pipeline)
+        if not isinstance(node_name, str) or node_name not in nodes:
+            raise DagValidationError(f"unknown node: {node_name!r}")
+        node_spec = nodes[node_name]
+        effective = self._effective_config(pipeline, config)
+        prepared = self._prepare_inputs(pipeline, inputs)
+        bindings = _pipeline_bindings(pipeline)
+        deps = self._dependency_components(node_spec)
+        inputs_explain: dict[str, Any] = {}
+        resolved_for_key: dict[str, Any] = {}
+        pending_reasons: list[str] = []
+        for input_name in node_spec.inputs:
+            target = f"{node_spec.name}.{input_name}"
+            source = bindings.get(target)
+            if source is None:
+                raise DagValidationError(f"missing binding for {target}")
+            source_str = str(source)
+            if "." in source_str:
+                src_node, src_out = source_str.split(".", 1)
+                if src_node in nodes and src_out in nodes[src_node].outputs:
+                    pending_reason = (
+                        f"input {input_name!r} depends on upstream node {src_node!r} "
+                        f"output {src_out!r}"
+                    )
+                    inputs_explain[input_name] = {
+                        "binding": source_str,
+                        "status": "pending",
+                        "source": "upstream",
+                        "upstream_node": src_node,
+                        "upstream_output": src_out,
+                        "reason": pending_reason,
+                    }
+                    pending_reasons.append(pending_reason)
+                    continue
+            if source_str in prepared:
+                value = prepared[source_str]
+                resolved_for_key[input_name] = value
+                if isinstance(value, ArtifactRef):
+                    digest = value.sha256
+                    kind = "artifact"
+                    extra: dict[str, Any] = {"storage": value.storage}
+                else:
+                    digest = hash_json(value)
+                    kind = "value"
+                    extra = {}
+                inputs_explain[input_name] = {
+                    "binding": source_str,
+                    "status": "resolved",
+                    "source": "pipeline_input",
+                    "kind": kind,
+                    "sha256": digest,
+                    "sha": digest,
+                    **extra,
+                }
+                continue
+            raise DagValidationError(f"unresolved binding for {target}: {source_str!r}")
+
+        cache_key: str | None
+        reason: str | None
+        if pending_reasons:
+            cache_key = None
+            reason = "inputs pending: " + "; ".join(pending_reasons)
+        else:
+            inputs_part = self._inputs_cache_part(node_spec, resolved_for_key)
+            payload = self._cache_payload(
+                node_spec, config=effective, inputs_part=inputs_part, deps=deps
+            )
+            cache_key = sha256_bytes(canonical_json_bytes(payload))
+            reason = None
+
+        selected_config = select_config(effective, node_spec.config_keys)
+        redacted_config = redact_value(selected_config, self.secrets)
+        source_files = [
+            {**entry, "sha": entry["sha256"]} for entry in deps["source_files"]
+        ]
+        config_files = [
+            {**entry, "sha": entry["sha256"]} for entry in deps["config_files"]
+        ]
+        env_keys = [dict(entry) for entry in deps["env_keys"]]
+        cache_policy: dict[str, Any] = {
+            "schema": CACHE_SCHEMA,
+            "cache": bool(node_spec.cache),
+            "cache_enabled": bool(node_spec.cache),
+            "config_keys": list(node_spec.config_keys),
+            "retries": node_spec.retry_policy.max_retries,
+            "retry_policy": {
+                "max_retries": node_spec.retry_policy.max_retries,
+                "backoff_base": node_spec.retry_policy.backoff_base,
+                "backoff_max": node_spec.retry_policy.backoff_max,
+                "jitter": node_spec.retry_policy.jitter,
+            },
+            "timeout_seconds": node_spec.timeout_seconds,
+        }
+        components: dict[str, Any] = {
+            "name": node_spec.name,
+            "version": str(node_spec.version),
+            "source_fingerprint": node_spec.source_fingerprint,
+            "source_files": source_files,
+            "config_files": config_files,
+            "env_keys": env_keys,
+            "config": redacted_config,
+            "inputs": inputs_explain,
+            "executor": str(node_spec.executor),
+            "timeout_seconds": node_spec.timeout_seconds,
+            "schema": CACHE_SCHEMA,
+        }
+        if isinstance(node_spec, MapNodeSpec):
+            map_info = {
+                "max_concurrency": node_spec.max_concurrency,
+                "items_input": node_spec.items_input,
+                "results_output": node_spec.results_output,
+            }
+            cache_policy["map"] = dict(map_info)
+            components["map"] = dict(map_info)
+        return {
+            "node": node_spec.name,
+            "cache_key": cache_key,
+            "reason": reason,
+            "components": components,
+            "cache_policy": cache_policy,
+        }
 
     def status(self, run_id: str | None = None) -> dict[str, Any]:
         if run_id is None:
@@ -323,6 +609,142 @@ class Engine:
     def _effective_config(self, pipeline: Pipeline, config: Mapping[str, Any] | None) -> dict[str, Any]:
         return deep_merge(dict(pipeline.config), dict(config or {}))
 
+    @staticmethod
+    def _downstream_map(deps: Mapping[str, set[str]]) -> dict[str, set[str]]:
+        downstream: dict[str, set[str]] = {name: set() for name in deps}
+        for name, node_deps in deps.items():
+            for dep in node_deps:
+                downstream.setdefault(dep, set()).add(name)
+        return downstream
+
+    @staticmethod
+    def _closure(start: Iterable[str], adjacency: Mapping[str, set[str]]) -> set[str]:
+        seen: set[str] = set()
+        stack = list(start)
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            stack.extend(adjacency.get(current, ()))
+        return seen
+
+    def _resolve_selection(
+        self,
+        *,
+        nodes: Mapping[str, NodeSpec],
+        deps: Mapping[str, set[str]],
+        order: Sequence[str],
+        only_nodes: Iterable[str],
+        from_nodes: Iterable[str],
+        to_nodes: Iterable[str],
+        retry_failed: bool,
+        resume: bool,
+        existing_rows: Mapping[str, Mapping[str, Any]],
+    ) -> set[str] | None:
+        only = _normalize_node_selection("only_nodes", only_nodes)
+        from_sel = _normalize_node_selection("from_nodes", from_nodes)
+        to_sel = _normalize_node_selection("to_nodes", to_nodes)
+        retry = bool(retry_failed)
+        active = [
+            name
+            for name, present in (
+                ("only_nodes", bool(only)),
+                ("from_nodes", bool(from_sel)),
+                ("to_nodes", bool(to_sel)),
+                ("retry_failed", retry),
+            )
+            if present
+        ]
+        if len(active) > 1:
+            raise DagValidationError(
+                "selection options are mutually exclusive: " + ", ".join(active)
+            )
+        if retry and not resume:
+            raise DagValidationError("retry_failed is only valid with resume()")
+        for label, selected_names in (
+            ("only_nodes", only),
+            ("from_nodes", from_sel),
+            ("to_nodes", to_sel),
+        ):
+            unknown = sorted(name for name in selected_names if name not in nodes)
+            if unknown:
+                raise DagValidationError(f"unknown node name(s) in {label}: {unknown}")
+        if not active:
+            return None
+        downstream = self._downstream_map(deps)
+        if only:
+            return set(only)
+        if from_sel:
+            return set(from_sel) | self._closure(from_sel, downstream)
+        if to_sel:
+            upstream = {name: set(node_deps) for name, node_deps in deps.items()}
+            return set(to_sel) | self._closure(to_sel, upstream)
+        statuses: dict[str, str] = {}
+        for name in order:
+            row = existing_rows.get(name)
+            statuses[name] = str(row["status"]) if row is not None else "pending"
+        selected: set[str] = {
+            name
+            for name in order
+            if statuses.get(name, "pending") in ("failed", "cancelled", "pending")
+        }
+        for name in list(selected):
+            for descendant in self._closure([name], downstream):
+                if descendant != name and statuses.get(descendant) != "succeeded":
+                    selected.add(descendant)
+        return selected
+
+    def _validate_selection_dependencies(
+        self,
+        *,
+        nodes: Mapping[str, NodeSpec],
+        deps: Mapping[str, set[str]],
+        selected: set[str] | None,
+        resume: bool,
+        existing_rows: Mapping[str, Mapping[str, Any]],
+    ) -> dict[str, dict[str, ArtifactRef]]:
+        if selected is None:
+            return {}
+        reusable: dict[str, dict[str, ArtifactRef]] = {}
+        if resume:
+            for name, row in existing_rows.items():
+                if name in selected or name not in nodes:
+                    continue
+                if row.get("status") != "succeeded":
+                    continue
+                refs = self._valid_outputs(
+                    nodes[name], self.ledger.list_outputs(int(row["node_run_id"]))
+                )
+                if refs is not None:
+                    reusable[name] = refs
+        missing_by_node: dict[str, list[str]] = {}
+        for name in sorted(selected):
+            missing = [
+                dep
+                for dep in sorted(deps.get(name, set()))
+                if dep not in selected and dep not in reusable
+            ]
+            if missing:
+                missing_by_node[name] = missing
+        if missing_by_node:
+            details = "; ".join(
+                f"{name} requires {missing}"
+                for name, missing in sorted(missing_by_node.items())
+            )
+            if resume:
+                raise DagValidationError(
+                    "selected nodes require upstream outputs that are neither selected nor "
+                    f"available from valid succeeded nodes: {details}; include those "
+                    "dependencies (for example with to_nodes/--to) or run them first"
+                )
+            raise DagValidationError(
+                "selected nodes require outputs from unselected upstream nodes: "
+                f"{details}; include dependencies with to_nodes/--to or run resume() to "
+                "reuse existing outputs"
+            )
+        return reusable
+
     def run(
         self,
         pipeline: Pipeline,
@@ -337,7 +759,23 @@ class Engine:
         fail_fast: bool | None = None,
         cancel_token: CancelToken | None = None,
         git_commit: str | None = None,
+        only_nodes: Iterable[str] = (),
+        from_nodes: Iterable[str] = (),
+        to_nodes: Iterable[str] = (),
+        retry_failed: bool = False,
     ) -> RunResult:
+        """Execute a pipeline.
+
+        Partial execution selection options ``only_nodes`` (exact nodes),
+        ``from_nodes`` (nodes plus all descendants) and ``to_nodes`` (nodes
+        plus all ancestors) are mutually exclusive. ``retry_failed`` is only
+        valid for :meth:`resume`. On a fresh run, selected nodes whose inputs
+        require outputs from unselected upstream nodes raise
+        :class:`DagValidationError`; use ``to_nodes``/``--to`` or resume an
+        existing run instead. Unselected nodes are reported as ``skipped`` and
+        are not executed or written to the ledger.
+        """
+
         pipeline.validate()
         effective = self._effective_config(pipeline, config)
         prepared = self._prepare_inputs(pipeline, inputs)
@@ -350,6 +788,26 @@ class Engine:
         unknown_forced = sorted(force_set - set(nodes))
         if unknown_forced:
             raise DagValidationError(f"unknown --force-node name(s): {unknown_forced}")
+        order = pipeline.topological_order()
+        deps = _node_dependencies(pipeline, nodes)
+        selected_nodes = self._resolve_selection(
+            nodes=nodes,
+            deps=deps,
+            order=order,
+            only_nodes=only_nodes,
+            from_nodes=from_nodes,
+            to_nodes=to_nodes,
+            retry_failed=retry_failed,
+            resume=False,
+            existing_rows={},
+        )
+        reused_outputs = self._validate_selection_dependencies(
+            nodes=nodes,
+            deps=deps,
+            selected=selected_nodes,
+            resume=False,
+            existing_rows={},
+        )
         effective_run_id = str(run_id or uuid.uuid4().hex)
         if self.ledger.get_run(effective_run_id) is not None:
             raise ValueError(f"run_id already exists: {effective_run_id}")
@@ -379,6 +837,9 @@ class Engine:
             no_cache=bool(no_cache),
             cancel_token=cancel_token,
             resume=False,
+            selected_nodes=selected_nodes,
+            reused_outputs=reused_outputs,
+            existing_rows=None,
         )
 
     def resume(
@@ -394,7 +855,24 @@ class Engine:
         max_parallel: int | None = None,
         fail_fast: bool | None = None,
         cancel_token: CancelToken | None = None,
+        only_nodes: Iterable[str] = (),
+        from_nodes: Iterable[str] = (),
+        to_nodes: Iterable[str] = (),
+        retry_failed: bool = False,
     ) -> RunResult:
+        """Resume an existing run, skipping valid completed nodes.
+
+        Supports the same mutually exclusive partial selection options as
+        :meth:`run` plus ``retry_failed=True``, which selects previously
+        failed/cancelled/pending nodes and any non-succeeded descendants
+        (mutually exclusive with ``only_nodes``/``from_nodes``/``to_nodes``).
+        Unselected succeeded nodes with valid outputs are reused to resolve
+        downstream inputs; other unselected nodes keep their existing status
+        (or are reported as ``skipped`` when they never ran). Incomplete or
+        invalid unselected upstream outputs needed by selected nodes raise
+        :class:`DagValidationError`.
+        """
+
         pipeline.validate()
         existing = self.ledger.get_run(run_id)
         if existing is None:
@@ -418,6 +896,29 @@ class Engine:
         unknown_forced = sorted(force_set - set(nodes))
         if unknown_forced:
             raise DagValidationError(f"unknown --force-node name(s): {unknown_forced}")
+        order = pipeline.topological_order()
+        deps = _node_dependencies(pipeline, nodes)
+        existing_rows = {
+            row["node_name"]: row for row in self.ledger.list_node_runs(run_id)
+        }
+        selected_nodes = self._resolve_selection(
+            nodes=nodes,
+            deps=deps,
+            order=order,
+            only_nodes=only_nodes,
+            from_nodes=from_nodes,
+            to_nodes=to_nodes,
+            retry_failed=retry_failed,
+            resume=True,
+            existing_rows=existing_rows,
+        )
+        reused_outputs = self._validate_selection_dependencies(
+            nodes=nodes,
+            deps=deps,
+            selected=selected_nodes,
+            resume=True,
+            existing_rows=existing_rows,
+        )
         stored_config = redact_value(effective, self.secrets)
         config_hash = sha256_bytes(canonical_json_bytes(stored_config))
         if hasattr(self.ledger, "reopen_run"):
@@ -438,6 +939,9 @@ class Engine:
             no_cache=bool(no_cache),
             cancel_token=cancel_token,
             resume=True,
+            selected_nodes=selected_nodes,
+            reused_outputs=reused_outputs,
+            existing_rows=existing_rows,
         )
 
     # ------------------------------------------------------------------
@@ -548,6 +1052,9 @@ class Engine:
         no_cache: bool,
         cancel_token: CancelToken | None,
         resume: bool,
+        selected_nodes: set[str] | None = None,
+        reused_outputs: Mapping[str, Mapping[str, ArtifactRef]] | None = None,
+        existing_rows: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> RunResult:
         token = cancel_token or CancelToken()
         order = list(pipeline.topological_order())
@@ -563,14 +1070,35 @@ class Engine:
         outputs_by_node: dict[str, dict[str, ArtifactRef]] = {}
         cached_nodes: list[str] = []
         resumed_nodes: list[str] = []
-        existing_rows: dict[str, dict[str, Any]] = {}
+        existing_rows_map: dict[str, dict[str, Any]] = {}
         if resume:
-            existing_rows = {
-                row["node_name"]: row for row in self.ledger.list_node_runs(run_id)
-            }
-            for name, row in existing_rows.items():
+            if existing_rows is not None:
+                existing_rows_map = {
+                    name: dict(row) for name, row in existing_rows.items()
+                }
+            else:
+                existing_rows_map = {
+                    row["node_name"]: row for row in self.ledger.list_node_runs(run_id)
+                }
+            for name, row in existing_rows_map.items():
                 if name in node_states:
-                    node_states[name] = row["status"]
+                    node_states[name] = str(row["status"])
+            for name, refs in (reused_outputs or {}).items():
+                if name in nodes and (selected_nodes is None or name not in selected_nodes):
+                    outputs_by_node[name] = dict(refs)
+        if selected_nodes is not None:
+            for name in order:
+                if name in selected_nodes:
+                    continue
+                if not resume or name not in existing_rows_map:
+                    node_states[name] = "skipped"
+                else:
+                    row = existing_rows_map[name]
+                    if (
+                        row.get("error")
+                        and node_states.get(name) in ("failed", "cancelled")
+                    ):
+                        errors[name] = redact_text(str(row["error"]), self.secrets)
 
         def descendants(name: str) -> set[str]:
             seen: set[str] = set()
@@ -583,9 +1111,12 @@ class Engine:
                 stack.extend(downstream.get(current, ()))
             return seen
 
+        remaining: set[str] = set(order) if selected_nodes is None else set(selected_nodes)
         if token.is_set():
             reason = token.reason
             for name in order:
+                if name not in remaining:
+                    continue
                 spec = nodes[name]
                 self._record_blocked_node(run_id, spec, reason)
                 node_states[name] = "cancelled"
@@ -600,7 +1131,6 @@ class Engine:
                 errors=errors,
             )
 
-        remaining: set[str] = set(order)
         running: dict[str, concurrent.futures.Future[_NodeOutcome]] = {}
         running_resources: dict[str, set[str]] = {}
         stop_scheduling = False
@@ -681,7 +1211,7 @@ class Engine:
                             force_nodes=force_nodes,
                             no_cache=no_cache,
                             token=token,
-                            existing_row=existing_rows.get(name),
+                            existing_row=existing_rows_map.get(name),
                             resume=resume,
                         )
                         running[name] = future
@@ -1026,6 +1556,7 @@ class Engine:
                     config=effective,
                     token=token,
                     log_path=log_path,
+                    cache_enabled=bool(node_spec.cache and not no_cache and not node_forced),
                 )
                 if token.is_set():
                     raise CancelledError(token.reason)
@@ -1117,22 +1648,25 @@ class Engine:
                     if delay > 0:
                         self._sleep(delay)
                     continue
+                final_message = message
+                if isinstance(exc, NodeTimeoutError) and local_attempt > 1:
+                    final_message = f"{message} (after {local_attempt} attempts)"
                 self.ledger.update_node_run(
                     node_run_id,
                     status="failed",
                     selected_attempt=attempt_number,
-                    error=message,
+                    error=final_message,
                     finished=True,
                 )
                 self.ledger.record_event(
                     run_id,
                     "node_failed",
                     node_name=node_spec.name,
-                    message=message,
+                    message=final_message,
                     data={"attempt": attempt_number, "node_run_id": node_run_id},
                 )
                 return _NodeOutcome(
-                    status="failed", node_run_id=node_run_id, error=message
+                    status="failed", node_run_id=node_run_id, error=final_message
                 )
             finally:
                 logger.removeHandler(handler)
@@ -1171,6 +1705,131 @@ class Engine:
             with log_path.open("a", encoding="utf-8") as handle:
                 handle.write(redact_text(text, self.secrets))
 
+    def _call_with_timeout(
+        self, node_spec: NodeSpec, call: Callable[[], Any]
+    ) -> Any:
+        """Run an in-process callable with the node's per-attempt timeout.
+
+        Python threads cannot be forcibly killed. On timeout the engine stops
+        waiting immediately and fails the attempt with :class:`NodeTimeoutError`,
+        while the background daemon thread may keep running until it returns.
+        Use ``executor="subprocess"`` when a hard kill is required.
+        """
+
+        timeout = node_spec.timeout_seconds
+        if timeout is None:
+            return call()
+        outcome: dict[str, Any] = {}
+        done = threading.Event()
+
+        def runner() -> None:
+            try:
+                outcome["result"] = call()
+            except BaseException as exc:  # noqa: BLE001 - re-raised in caller thread
+                outcome["error"] = exc
+            finally:
+                done.set()
+
+        thread = threading.Thread(
+            target=runner,
+            name=f"struaxis-node-timeout-{node_spec.name}",
+            daemon=True,
+        )
+        thread.start()
+        if not done.wait(timeout):
+            raise NodeTimeoutError(
+                f"node {node_spec.name!r} timed out after {timeout:g}s"
+            )
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome.get("result")
+
+    def _map_input_items(self, node_spec: MapNodeSpec, value: Any) -> list[Any]:
+        if isinstance(value, ArtifactRef):
+            try:
+                data = self.artifacts.read_bytes(value, workspace=self.workspace)
+                value = json.loads(data.decode("utf-8"))
+            except (ArtifactError, OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
+                raise NodeExecutionError(
+                    f"map node {node_spec.name!r} input {node_spec.items_input!r} "
+                    f"artifact could not be decoded as JSON: {exc}"
+                ) from exc
+        if not isinstance(value, list):
+            raise NodeExecutionError(
+                f"map node {node_spec.name!r} input {node_spec.items_input!r} "
+                f"must be a list, got {type(value).__name__}"
+            )
+        return value
+
+    def _map_item_signature(
+        self, node_spec: MapNodeSpec, config: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        deps = self._dependency_components(node_spec)
+        return {
+            "schema": MAP_ITEM_CACHE_SCHEMA,
+            "node": node_spec.name,
+            "version": str(node_spec.version),
+            "source": str(node_spec.source_fingerprint),
+            "source_files": deps["source_files"],
+            "config_files": deps["config_files"],
+            "env_keys": deps["env_keys"],
+            "config": select_config(config, node_spec.config_keys),
+            "executor": str(node_spec.executor),
+            "items_input": node_spec.items_input,
+            "results_output": node_spec.results_output,
+            "timeout_seconds": node_spec.timeout_seconds,
+        }
+
+    def _invoke_map_node(
+        self,
+        node_spec: MapNodeSpec,
+        *,
+        ctx: NodeContext,
+        inputs: Mapping[str, Any],
+        config: Mapping[str, Any],
+        token: CancelToken,
+        cache_enabled: bool,
+    ) -> dict[str, list[Any]]:
+        if node_spec.items_input not in inputs:
+            raise NodeExecutionError(
+                f"map node {node_spec.name!r} is missing input {node_spec.items_input!r}"
+            )
+        items = self._map_input_items(node_spec, inputs[node_spec.items_input])
+        fn = getattr(node_spec, "fn", None) or getattr(node_spec, "raw_fn", None)
+        if fn is None:
+            raise NodeExecutionError(f"node {node_spec.name!r} has no callable")
+        signature = self._map_item_signature(node_spec, config)
+        results, stats = run_map_items(
+            node_spec,
+            fn,
+            items=items,
+            ctx=ctx,
+            config=config,
+            signature=signature,
+            cache_dir=self.home / "map_cache",
+            cache_enabled=cache_enabled,
+            sleep=self._sleep,
+            jitter=self._jitter,
+            token=token,
+        )
+        ctx.log(
+            logging.INFO,
+            "map node %s: %d items (%d cached, %d executed, %d retries)",
+            node_spec.name,
+            stats["items"],
+            stats["cached_items"],
+            stats["executed_items"],
+            stats["retries"],
+        )
+        if ctx.run_id:
+            self.ledger.record_event(
+                ctx.run_id,
+                "node_map_stats",
+                node_name=node_spec.name,
+                data=stats,
+            )
+        return {node_spec.results_output: results}
+
     def _invoke_node(
         self,
         node_spec: NodeSpec,
@@ -1180,13 +1839,36 @@ class Engine:
         config: dict[str, Any],
         token: CancelToken,
         log_path: Path,
+        cache_enabled: bool = True,
     ) -> Any:
         executor = str(node_spec.executor)
         fn = getattr(node_spec, "fn", None) or getattr(node_spec, "raw_fn", None)
         if fn is None:
             raise NodeExecutionError(f"node {node_spec.name!r} has no callable")
+        if isinstance(node_spec, MapNodeSpec):
+            if executor != "local":
+                raise NodeExecutionError(
+                    f"map node {node_spec.name!r} supports only the local executor, "
+                    f"got {executor!r}"
+                )
+
+            def call_map() -> Any:
+                return self._invoke_map_node(
+                    node_spec,
+                    ctx=ctx,
+                    inputs=inputs,
+                    config=config,
+                    token=token,
+                    cache_enabled=cache_enabled,
+                )
+
+            return self._call_with_timeout(node_spec, call_map)
         if executor == "local":
-            return fn(ctx, inputs, config)
+
+            def call_local() -> Any:
+                return fn(ctx, inputs, config)
+
+            return self._call_with_timeout(node_spec, call_local)
         if executor == "subprocess":
             return self._invoke_subprocess(
                 node_spec, ctx=ctx, inputs=inputs, config=config, token=token, log_path=log_path
@@ -1194,9 +1876,13 @@ class Engine:
         handler = self._executors.get(executor)
         if handler is None:
             raise NodeExecutionError(f"unknown executor {executor!r} for node {node_spec.name!r}")
-        if hasattr(handler, "execute"):
-            return handler.execute(node_spec, ctx, inputs, config)
-        return handler(node_spec, ctx, inputs, config)
+
+        def call_custom() -> Any:
+            if hasattr(handler, "execute"):
+                return handler.execute(node_spec, ctx, inputs, config)
+            return handler(node_spec, ctx, inputs, config)
+
+        return self._call_with_timeout(node_spec, call_custom)
 
     def _invoke_subprocess(
         self,
@@ -1270,11 +1956,35 @@ class Engine:
         )
         stdout = ""
         stderr = ""
+        timeout_seconds = node_spec.timeout_seconds
+        deadline = (
+            time.monotonic() + timeout_seconds
+            if timeout_seconds is not None
+            else None
+        )
+        first_call = True
+        timed_out = False
         try:
-            try:
-                stdout, stderr = proc.communicate(input=payload_text, timeout=0.05)
-            except subprocess.TimeoutExpired:
-                while True:
+            while True:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    poll_timeout = min(0.05, max(remaining, 0.0))
+                else:
+                    poll_timeout = 0.05
+                try:
+                    if first_call:
+                        stdout, stderr = proc.communicate(
+                            input=payload_text, timeout=poll_timeout
+                        )
+                        first_call = False
+                    else:
+                        stdout, stderr = proc.communicate(timeout=poll_timeout)
+                    break
+                except subprocess.TimeoutExpired:
+                    first_call = False
                     if token.is_set():
                         proc.terminate()
                         try:
@@ -1284,11 +1994,26 @@ class Engine:
                             stdout, stderr = proc.communicate()
                         self._append_subprocess_log(log_path, stdout or "", stderr or "")
                         raise CancelledError(token.reason) from None
-                    try:
-                        stdout, stderr = proc.communicate(timeout=0.05)
+                    if deadline is not None and time.monotonic() >= deadline:
+                        timed_out = True
                         break
-                    except subprocess.TimeoutExpired:
-                        continue
+            if timed_out:
+                proc.terminate()
+                try:
+                    stdout, stderr = proc.communicate(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    stdout, stderr = proc.communicate()
+                self._append_subprocess_log(log_path, stdout or "", stderr or "")
+                timeout_label = (
+                    f"{timeout_seconds:g}s"
+                    if timeout_seconds is not None
+                    else "the configured timeout"
+                )
+                raise NodeTimeoutError(
+                    f"node {node_spec.name!r} timed out after {timeout_label} "
+                    "(subprocess terminated)"
+                )
         finally:
             if proc.poll() is None:
                 proc.kill()

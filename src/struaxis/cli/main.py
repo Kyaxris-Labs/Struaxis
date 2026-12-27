@@ -1,4 +1,8 @@
-"""struaxis CLI: plan, run, status, resume, logs, clean, graph, doctor, instances, runpod."""
+"""struaxis CLI.
+
+Commands: plan, validate, run, resume, status, logs, graph, explain, export,
+gc, costs, clean, doctor, init, plugins, completion, instances and runpod.
+"""
 
 from __future__ import annotations
 
@@ -11,19 +15,29 @@ import os
 import re
 import shutil
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any
 
 import struaxis
+import struaxis.plugins as plugins
 from struaxis.artifacts.refs import ArtifactRef
+from struaxis.artifacts.store import ArtifactStore
+from struaxis.cli.completion import completion_script
 from struaxis.config import ConfigError, load_config, parse_inputs
 from struaxis.core.errors import StruaxisError
 from struaxis.core.pipeline import Pipeline
+from struaxis.costs import cost_report
 from struaxis.ledger.store import Ledger
 from struaxis.redaction import redact_text
 from struaxis.runtime.engine import Engine
+from struaxis.runtime.provenance import (
+    ProvenanceError,
+    export_run_bundle,
+    garbage_collect,
+)
 
 
 class CliError(Exception):
@@ -69,6 +83,11 @@ def build_parser() -> argparse.ArgumentParser:
     plan = subparsers.add_parser("plan", parents=[common], help="Validate and show the execution DAG.")
     add_config_options(plan)
 
+    validate = subparsers.add_parser(
+        "validate", parents=[common], help="Validate a pipeline and print the plan JSON."
+    )
+    add_config_options(validate)
+
     run = subparsers.add_parser("run", parents=[common], help="Execute a pipeline DAG.")
     add_config_options(run)
     run.add_argument("--run-id", default=None, help="Explicit run identifier.")
@@ -83,6 +102,36 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Continue independent nodes after a failure and cancel only its dependents.",
     )
+    run.add_argument(
+        "--only",
+        dest="only_nodes",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Run only the named node(s) (repeatable; mutually exclusive with --from/--to).",
+    )
+    run.add_argument(
+        "--from",
+        dest="from_nodes",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Run the named node(s) and all descendants (repeatable; mutually exclusive with --only/--to).",
+    )
+    run.add_argument(
+        "--to",
+        dest="to_nodes",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Run the named node(s) and all ancestors (repeatable; mutually exclusive with --only/--from).",
+    )
+
+    explain = subparsers.add_parser(
+        "explain", parents=[common], help="Explain a node's cache key and dependencies without running it."
+    )
+    add_config_options(explain)
+    explain.add_argument("--node", required=True, metavar="NAME", help="Node name to explain.")
 
     status = subparsers.add_parser("status", parents=[common], help="Show one run or recent runs.")
     status.add_argument("run_id", nargs="?", default=None)
@@ -95,14 +144,82 @@ def build_parser() -> argparse.ArgumentParser:
     resume.add_argument("--no-cache", action="store_true")
     resume.add_argument("--max-parallel", type=int, default=None)
     resume.add_argument("--no-fail-fast", action="store_true")
+    resume.add_argument(
+        "--only",
+        dest="only_nodes",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Resume only the named node(s) (repeatable; mutually exclusive with --from/--to/--failed).",
+    )
+    resume.add_argument(
+        "--from",
+        dest="from_nodes",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Resume the named node(s) and all descendants (repeatable; mutually exclusive with --only/--to/--failed).",
+    )
+    resume.add_argument(
+        "--to",
+        dest="to_nodes",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Resume the named node(s) and all ancestors (repeatable; mutually exclusive with --only/--from/--failed).",
+    )
+    resume.add_argument(
+        "--failed",
+        "--retry-failed",
+        dest="retry_failed",
+        action="store_true",
+        help="Retry failed/cancelled/pending nodes and their non-succeeded descendants.",
+    )
 
     logs = subparsers.add_parser("logs", parents=[common], help="Print node attempt logs for a run.")
     logs.add_argument("run_id")
     logs.add_argument("--node", default=None)
 
-    clean = subparsers.add_parser("clean", parents=[common], help="Remove work/log files or delete one run.")
+    export = subparsers.add_parser(
+        "export", parents=[common], help="Export a portable run bundle as a directory or zip archive."
+    )
+    export.add_argument("run_id")
+    export.add_argument(
+        "--out", required=True, metavar="PATH", help="Destination directory or .zip archive."
+    )
+    export.add_argument(
+        "--no-cas-artifacts", action="store_true", help="Do not include CAS artifact bytes in the bundle."
+    )
+    export.add_argument("--no-logs", action="store_true", help="Do not include attempt logs in the bundle.")
+    export.add_argument(
+        "--no-verify", action="store_true", help="Skip pre-export artifact verification."
+    )
+    export.add_argument(
+        "--config", help="Optional config file used to read run.secrets_env for redaction."
+    )
+
+    gc = subparsers.add_parser(
+        "gc", parents=[common], help="Garbage-collect unreferenced artifact rows and CAS blobs."
+    )
+    gc.add_argument(
+        "--dry-run", action="store_true", help="Report what would be deleted without changing anything."
+    )
+
+    costs = subparsers.add_parser("costs", parents=[common], help="Report token and cost usage from the ledger.")
+    costs.add_argument("--run-id", default=None, help="Limit usage and lease reporting to one run.")
+
+    clean = subparsers.add_parser(
+        "clean",
+        parents=[common],
+        help="Remove work/log files, garbage-collect CAS or delete one run.",
+    )
     clean.add_argument("--work", action="store_true", help="Remove the work directory (CAS is kept).")
     clean.add_argument("--logs", action="store_true", help="Remove the logs directory.")
+    clean.add_argument(
+        "--cas",
+        action="store_true",
+        help="Garbage-collect unreferenced artifact rows and CAS blobs.",
+    )
     clean.add_argument("--run", dest="delete_run_id", default=None, metavar="RUN_ID")
     clean.add_argument("--yes", action="store_true", help="Confirm destructive cleanup.")
 
@@ -112,6 +229,34 @@ def build_parser() -> argparse.ArgumentParser:
 
     doctor = subparsers.add_parser("doctor", parents=[common], help="Check local runtime health.")
     doctor.add_argument("--json", action="store_true", help="Accepted for compatibility (JSON is default).")
+
+    init = subparsers.add_parser(
+        "init", parents=[common], help="Create a minimal working Struaxis project."
+    )
+    init.add_argument(
+        "directory", nargs="?", default=".", help="Project directory (default: current directory)."
+    )
+    init.add_argument("--name", default="hello", help="Pipeline name for the generated project.")
+    init.add_argument(
+        "--force", action="store_true", help="Overwrite existing generated files."
+    )
+
+    plugins_cmd = subparsers.add_parser(
+        "plugins", parents=[common], help="List discovered plugin entry points."
+    )
+    plugins_cmd.add_argument(
+        "--json", action="store_true", help="Accepted for compatibility (JSON is default)."
+    )
+
+    completion = subparsers.add_parser(
+        "completion", parents=[common], help="Print a shell completion script."
+    )
+    completion.add_argument(
+        "--shell",
+        required=True,
+        choices=["bash", "zsh", "fish", "powershell"],
+        help="Target shell for the completion script.",
+    )
 
     instances = subparsers.add_parser("instances", parents=[common], help="Vast.ai instance lifecycle helpers.")
     inst_sub = instances.add_subparsers(dest="instances_command", required=True)
@@ -197,14 +342,25 @@ def _import_factory(spec: str, search_paths: Sequence[Path]) -> Any:
         text = str(path)
         if text not in sys.path:
             sys.path.insert(0, text)
-    if ":" not in str(spec):
-        raise CliError(f"pipeline factory must be module:callable, got {spec!r}")
-    module_name, attr_path = str(spec).split(":", 1)
+    raw_spec = str(spec).strip()
+    if not raw_spec:
+        raise CliError("pipeline factory must be module:callable or a plugin name")
+    if ":" not in raw_spec:
+        try:
+            factory = plugins.load_pipeline_factory(raw_spec)
+        except Exception as exc:  # noqa: BLE001 - sanitized CLI error
+            raise CliError(
+                f"could not load pipeline plugin {raw_spec!r}: {type(exc).__name__}: {exc}"
+            ) from exc
+        if not callable(factory):
+            raise CliError(f"pipeline plugin factory is not callable: {raw_spec!r}")
+        return factory
+    module_name, attr_path = raw_spec.split(":", 1)
     if not module_name or not attr_path:
         raise CliError(f"pipeline factory must be module:callable, got {spec!r}")
     try:
         module = importlib.import_module(module_name)
-        factory: Any = module
+        factory = module
         for part in attr_path.split("."):
             factory = getattr(factory, part)
     except Exception as exc:  # noqa: BLE001 - sanitized CLI error
@@ -269,7 +425,44 @@ def _engine(
     workspace: Path,
     data: Mapping[str, Any],
 ) -> Engine:
-    return Engine(home=home, workspace=workspace, secrets=_secret_values(data))
+    executors: dict[str, Any] = {}
+    try:
+        executors.update(plugins.discover_executors())
+    except StruaxisError as exc:
+        raise CliError(f"could not load executor plugins: {exc}") from exc
+    return Engine(
+        home=home,
+        workspace=workspace,
+        secrets=_secret_values(data),
+        executors=executors,
+    )
+
+
+def _selection_kwargs(args: argparse.Namespace, *, resume: bool) -> dict[str, Any]:
+    only_nodes = list(getattr(args, "only_nodes", []) or [])
+    from_nodes = list(getattr(args, "from_nodes", []) or [])
+    to_nodes = list(getattr(args, "to_nodes", []) or [])
+    retry_failed = bool(getattr(args, "retry_failed", False))
+    active = [
+        label
+        for label, present in (
+            ("--only", bool(only_nodes)),
+            ("--from", bool(from_nodes)),
+            ("--to", bool(to_nodes)),
+            ("--failed/--retry-failed", retry_failed),
+        )
+        if present
+    ]
+    if len(active) > 1:
+        raise CliError("selection options are mutually exclusive: " + ", ".join(active))
+    if retry_failed and not resume:
+        raise CliError("--failed/--retry-failed is only valid with resume")
+    return {
+        "only_nodes": only_nodes,
+        "from_nodes": from_nodes,
+        "to_nodes": to_nodes,
+        "retry_failed": retry_failed,
+    }
 
 
 def _ref_payload(ref: ArtifactRef) -> dict[str, Any]:
@@ -367,6 +560,7 @@ def _ordered_nodes(pipeline: Pipeline) -> list[Any]:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
+    selection = _selection_kwargs(args, resume=False)
     pipeline, data, workspace, home, inputs, _ = _load_pipeline_context(args)
     engine = _engine(home, workspace, data)
     try:
@@ -379,6 +573,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
             no_cache=bool(getattr(args, "no_cache", False)),
             max_parallel=_max_parallel_setting(args, data),
             fail_fast=_fail_fast_setting(args, data),
+            only_nodes=selection["only_nodes"],
+            from_nodes=selection["from_nodes"],
+            to_nodes=selection["to_nodes"],
+            retry_failed=selection["retry_failed"],
         )
     finally:
         engine.close()
@@ -413,6 +611,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_resume(args: argparse.Namespace) -> int:
+    selection = _selection_kwargs(args, resume=True)
     pipeline, data, workspace, home, inputs, _ = _load_pipeline_context(args)
     engine = _engine(home, workspace, data)
     try:
@@ -424,6 +623,10 @@ def _cmd_resume(args: argparse.Namespace) -> int:
             no_cache=bool(getattr(args, "no_cache", False)),
             max_parallel=_max_parallel_setting(args, data),
             fail_fast=_fail_fast_setting(args, data),
+            only_nodes=selection["only_nodes"],
+            from_nodes=selection["from_nodes"],
+            to_nodes=selection["to_nodes"],
+            retry_failed=selection["retry_failed"],
         )
     except KeyError as exc:
         raise CliError(f"run not found: {args.run_id}") from exc
@@ -459,8 +662,9 @@ def _cmd_clean(args: argparse.Namespace) -> int:
     data, _ = _load_config_data(args) if getattr(args, "config", None) else ({}, None)
     workspace = _resolve_workspace(args, data)
     home = _resolve_home(args, data, workspace)
-    if not (args.work or args.logs or args.delete_run_id):
-        raise CliError("clean requires at least one of --work, --logs or --run RUN_ID")
+    clean_cas = bool(getattr(args, "cas", False))
+    if not (args.work or args.logs or clean_cas or args.delete_run_id):
+        raise CliError("clean requires at least one of --work, --logs, --cas or --run RUN_ID")
     if not args.yes:
         raise CliError("clean is destructive: pass --yes to confirm")
     removed: dict[str, Any] = {}
@@ -474,18 +678,22 @@ def _cmd_clean(args: argparse.Namespace) -> int:
         if target.exists():
             shutil.rmtree(target)
         removed["logs"] = str(target)
-    if args.delete_run_id:
+    if args.delete_run_id or clean_cas:
         ledger = Ledger(home / "ledger.sqlite3")
         try:
-            if hasattr(ledger, "delete_run"):
-                deleted = bool(ledger.delete_run(args.delete_run_id))
-            else:
-                raise CliError("installed ledger does not support deleting runs")
+            if args.delete_run_id:
+                if hasattr(ledger, "delete_run"):
+                    deleted = bool(ledger.delete_run(args.delete_run_id))
+                else:
+                    raise CliError("installed ledger does not support deleting runs")
+                if not deleted:
+                    raise CliError(f"run not found: {args.delete_run_id}")
+                removed["run"] = args.delete_run_id
+            if clean_cas:
+                artifacts = ArtifactStore(home / "artifacts", workspace=workspace)
+                removed["cas"] = garbage_collect(ledger, artifacts, dry_run=False)
         finally:
             ledger.close()
-        if not deleted:
-            raise CliError(f"run not found: {args.delete_run_id}")
-        removed["run"] = args.delete_run_id
     _print_json({"cleaned": removed})
     return 0
 
@@ -510,6 +718,71 @@ def _cmd_graph(args: argparse.Namespace) -> int:
     return 0
 
 
+def _lease_diagnostics(ledger: Ledger) -> dict[str, Any]:
+    from struaxis.adapters.lifecycle import LeaseRecord, lease_is_active, parse_timestamp
+
+    try:
+        rows = ledger.list_leases()
+    except Exception:
+        rows = []
+    now_epoch = time.time()
+    active_items: list[dict[str, Any]] = []
+    expired_items: list[dict[str, Any]] = []
+    released_count = 0
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        try:
+            record = LeaseRecord.from_ledger(row)
+        except Exception:
+            continue
+        if not lease_is_active(record):
+            released_count += 1
+            continue
+        expires_raw: Any = record.expires_at or record.metadata.get("expires_at")
+        expired = False
+        if expires_raw is not None:
+            try:
+                expired = parse_timestamp(expires_raw) <= now_epoch
+            except (TypeError, ValueError):
+                expired = False
+        item = {
+            "lease_id": redact_text(record.lease_id),
+            "provider": redact_text(record.provider),
+            "instance_id": (
+                redact_text(record.instance_id) if record.instance_id is not None else None
+            ),
+            "status": redact_text(record.status),
+            "hourly_cost": record.hourly_cost,
+            "expires_at": str(expires_raw) if expires_raw is not None else None,
+            "heartbeat_at": record.heartbeat_at,
+            "expired": expired,
+        }
+        active_items.append(item)
+        if expired:
+            expired_items.append(item)
+    active_ids = [item["lease_id"] for item in active_items]
+    expired_ids = [item["lease_id"] for item in expired_items]
+    return {
+        "total": len(rows),
+        "total_count": len(rows),
+        "active": len(active_items),
+        "active_count": len(active_items),
+        "released": released_count,
+        "expired_active": len(expired_items),
+        "expired_active_count": len(expired_items),
+        "expired": len(expired_items),
+        "expired_count": len(expired_items),
+        "active_unexpired": len(active_items) - len(expired_items),
+        "active_lease_ids": active_ids,
+        "active_ids": active_ids,
+        "expired_active_lease_ids": expired_ids,
+        "expired_active_ids": expired_ids,
+        "active_leases": active_items,
+        "expired_active_leases": expired_items,
+    }
+
+
 def _cmd_doctor(args: argparse.Namespace) -> int:
     data, _ = _load_config_data(args) if getattr(args, "config", None) else ({}, None)
     workspace = _resolve_workspace(args, data)
@@ -522,6 +795,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             schema_version = schema_version()
         integrity = bool(ledger.check_integrity()) if hasattr(ledger, "check_integrity") else True
         run_count = len(ledger.list_runs(limit=100000))
+        lease_diagnostics = _lease_diagnostics(ledger)
     finally:
         ledger.close()
     payload = {
@@ -535,8 +809,171 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "run_count": run_count,
         "artifacts_dir": str(home / "artifacts"),
         "httpx_available": importlib.util.find_spec("httpx") is not None,
+        "leases": lease_diagnostics,
     }
     _print_json(payload)
+    return 0
+
+
+def _cmd_validate(args: argparse.Namespace) -> int:
+    return _cmd_plan(args)
+
+
+def _cmd_explain(args: argparse.Namespace) -> int:
+    pipeline, data, workspace, home, inputs, _ = _load_pipeline_context(args)
+    engine = _engine(home, workspace, data)
+    try:
+        info = engine.explain(pipeline, str(args.node), inputs=inputs)
+    finally:
+        engine.close()
+    _print_json(info)
+    return 0
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    data, _ = _load_config_data(args) if getattr(args, "config", None) else ({}, None)
+    workspace = _resolve_workspace(args, data)
+    home = _resolve_home(args, data, workspace)
+    out_path = Path(str(args.out)).expanduser()
+    if not out_path.is_absolute():
+        out_path = workspace / out_path
+    out_path = out_path.resolve()
+    ledger = Ledger(home / "ledger.sqlite3")
+    try:
+        artifacts = ArtifactStore(home / "artifacts", workspace=workspace)
+        try:
+            report = export_run_bundle(
+                ledger,
+                workspace,
+                str(args.run_id),
+                out_path,
+                include_cas_artifacts=not bool(getattr(args, "no_cas_artifacts", False)),
+                verify=not bool(getattr(args, "no_verify", False)),
+                include_logs=not bool(getattr(args, "no_logs", False)),
+                secrets=_secret_values(data),
+                artifacts=artifacts,
+            )
+        except ProvenanceError as exc:
+            raise CliError(str(exc)) from exc
+    finally:
+        ledger.close()
+    _print_json(report)
+    return 0
+
+
+def _cmd_gc(args: argparse.Namespace) -> int:
+    data, _ = _load_config_data(args) if getattr(args, "config", None) else ({}, None)
+    workspace = _resolve_workspace(args, data)
+    home = _resolve_home(args, data, workspace)
+    ledger = Ledger(home / "ledger.sqlite3")
+    try:
+        artifacts = ArtifactStore(home / "artifacts", workspace=workspace)
+        report = garbage_collect(ledger, artifacts, dry_run=bool(getattr(args, "dry_run", False)))
+    finally:
+        ledger.close()
+    _print_json(report)
+    return 0
+
+
+def _cmd_costs(args: argparse.Namespace) -> int:
+    data, _ = _load_config_data(args) if getattr(args, "config", None) else ({}, None)
+    workspace = _resolve_workspace(args, data)
+    home = _resolve_home(args, data, workspace)
+    ledger = Ledger(home / "ledger.sqlite3")
+    try:
+        report = cost_report(ledger, run_id=getattr(args, "run_id", None))
+    finally:
+        ledger.close()
+    _print_json(report)
+    return 0
+
+
+def _init_pipeline_source(name: str) -> str:
+    name_literal = json.dumps(name, ensure_ascii=False)
+    return f'''"""Struaxis pipeline generated by `struaxis init`.
+
+Run it with:
+    struaxis plan --config struaxis.toml
+    struaxis run --config struaxis.toml
+"""
+
+from __future__ import annotations
+
+from struaxis import JSON, Pipeline, node
+
+
+@node(name="hello", outputs={{"message": JSON}})
+def hello(ctx, inputs, config):
+    greeting = config.get("greeting", "Hello")
+    return {{"message": {{"text": f"{{greeting}}, Struaxis!"}}}}
+
+
+def build_pipeline(config):
+    return Pipeline(
+        name={name_literal},
+        version="1",
+        nodes=[hello],
+        config=dict(config),
+    )
+'''
+
+
+def _init_config_source() -> str:
+    return """# Struaxis project configuration generated by `struaxis init`.
+[pipeline]
+factory = "pipeline:build_pipeline"
+
+[pipeline.config]
+greeting = "Hello"
+"""
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    directory = Path(str(getattr(args, "directory", ".") or ".")).expanduser()
+    name = str(getattr(args, "name", "hello") or "").strip()
+    if not name:
+        raise CliError("--name must be a non-empty pipeline name")
+    if directory.exists() and not directory.is_dir():
+        raise CliError(f"init target is not a directory: {directory}")
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory.resolve()
+    pipeline_path = target / "pipeline.py"
+    config_path = target / "struaxis.toml"
+    generated = (pipeline_path, config_path)
+    for path in generated:
+        if path.is_dir():
+            raise CliError(f"cannot write generated file over a directory: {path}")
+    existing = [path for path in generated if path.exists()]
+    if existing and not bool(getattr(args, "force", False)):
+        names = ", ".join(str(path) for path in existing)
+        raise CliError(f"refusing to overwrite existing file(s): {names}; pass --force to overwrite")
+    pipeline_path.write_text(_init_pipeline_source(name), encoding="utf-8")
+    config_path.write_text(_init_config_source(), encoding="utf-8")
+    created_files = [str(pipeline_path), str(config_path)]
+    payload = {
+        "name": name,
+        "directory": str(target),
+        "pipeline": str(pipeline_path),
+        "config": str(config_path),
+        "files": created_files,
+        "created": created_files,
+        "overwritten": [path.name for path in existing],
+    }
+    _print_json(payload)
+    return 0
+
+
+def _cmd_plugins(args: argparse.Namespace) -> int:
+    groups = plugins.list_plugins()
+    payload: dict[str, Any] = {"groups": groups, "count": sum(len(rows) for rows in groups.values())}
+    payload.update(groups)
+    _print_json(payload)
+    return 0
+
+
+def _cmd_completion(args: argparse.Namespace) -> int:
+    script = completion_script(str(args.shell))
+    sys.stdout.write(script)
     return 0
 
 
@@ -659,13 +1096,21 @@ def _dispatch(args: argparse.Namespace) -> int:
     command = args.command
     handlers = {
         "plan": _cmd_plan,
+        "validate": _cmd_validate,
         "run": _cmd_run,
+        "explain": _cmd_explain,
         "status": _cmd_status,
         "resume": _cmd_resume,
         "logs": _cmd_logs,
+        "export": _cmd_export,
+        "gc": _cmd_gc,
+        "costs": _cmd_costs,
         "clean": _cmd_clean,
         "graph": _cmd_graph,
         "doctor": _cmd_doctor,
+        "init": _cmd_init,
+        "plugins": _cmd_plugins,
+        "completion": _cmd_completion,
         "instances": _cmd_instances,
         "runpod": _cmd_runpod,
     }

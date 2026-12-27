@@ -19,6 +19,10 @@ class RetryableError(NodeExecutionError):
     """A transient failure that is safe to retry under the retry policy."""
 
 
+class NodeTimeoutError(RetryableError):
+    """A node attempt exceeded its configured ``timeout_seconds`` budget."""
+
+
 class CancelledError(StruaxisError):
     """A run or node was cancelled."""
 

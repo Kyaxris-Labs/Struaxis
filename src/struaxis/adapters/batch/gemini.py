@@ -224,6 +224,12 @@ class GeminiBatchProvider(BatchProvider):
         environ: Mapping[str, str] | None = None,
         sleep: Any = None,
         monotonic: Any = None,
+        ledger: Any = None,
+        run_id: str | None = None,
+        node_name: str | None = None,
+        input_cost_per_million: float | None = None,
+        output_cost_per_million: float | None = None,
+        budget: Any = None,
     ) -> None:
         super().__init__(
             api_key_env=api_key_env,
@@ -238,6 +244,12 @@ class GeminiBatchProvider(BatchProvider):
             environ=environ,
             sleep=sleep,
             monotonic=monotonic,
+            ledger=ledger,
+            run_id=run_id,
+            node_name=node_name,
+            input_cost_per_million=input_cost_per_million,
+            output_cost_per_million=output_cost_per_million,
+            budget=budget,
         )
         if model is not None and (not isinstance(model, str) or not model.strip()):
             raise BatchConfigError("model must be a non-empty string or None")
@@ -338,6 +350,7 @@ class GeminiBatchProvider(BatchProvider):
         *,
         display_name: str | None = None,
         priority: int | None = None,
+        estimated_cost_usd: float | None = None,
     ) -> BatchJob:
         items = self._validate_requests(requests)
         model, entries = self._build_inline(items)
@@ -354,6 +367,9 @@ class GeminiBatchProvider(BatchProvider):
             batch["priority"] = priority
         payload = {"batch": batch}
         self._ensure_json_serializable(payload, context="Gemini batch payload")
+        self._preflight_budget(
+            requests=len(items), estimated_cost_usd=estimated_cost_usd
+        )
 
         api_key = self._read_api_key()
         secrets = (api_key,)
@@ -367,10 +383,19 @@ class GeminiBatchProvider(BatchProvider):
             context="batch create",
         )
         data = self._json_object(response, context="batch create", secrets=secrets)
-        return self._parse_job(data, secrets=secrets)
+        job = self._parse_job(data, secrets=secrets)
+        self._note_submitted(
+            job,
+            custom_ids=[item.custom_id for item in items],
+            model=model,
+            request_count=len(items),
+        )
+        return job
 
-    def get(self, batch_id: str) -> BatchJob:
-        name = self._batch_name(batch_id)
+    def get(self, batch_id: str | None = None) -> BatchJob:
+        if batch_id is None:
+            batch_id = self._attached_batch_id
+        name = self._batch_name(self._validate_batch_id(batch_id))
         api_key = self._read_api_key()
         secrets = (api_key,)
         response = self._request(
@@ -381,10 +406,14 @@ class GeminiBatchProvider(BatchProvider):
             context="batch retrieve",
         )
         data = self._json_object(response, context="batch retrieve", secrets=secrets)
-        return self._parse_job(data, secrets=secrets)
+        job = self._parse_job(data, secrets=secrets)
+        self._note_job(job)
+        return job
 
-    def cancel(self, batch_id: str) -> BatchJob:
-        name = self._batch_name(batch_id)
+    def cancel(self, batch_id: str | None = None) -> BatchJob:
+        if batch_id is None:
+            batch_id = self._attached_batch_id
+        name = self._batch_name(self._validate_batch_id(batch_id))
         api_key = self._read_api_key()
         secrets = (api_key,)
         response = self._request(
@@ -396,14 +425,19 @@ class GeminiBatchProvider(BatchProvider):
         )
         data = self._json_object(response, context="batch cancel", secrets=secrets)
         if _optional_id(data.get("name")) is not None:
-            return self._parse_job(data, secrets=secrets)
-        # Some responses return an empty object; fetch the authoritative state.
-        return self.get(name)
+            job = self._parse_job(data, secrets=secrets)
+        else:
+            # Some responses return an empty object; fetch the authoritative state.
+            job = self.get(name)
+        self._note_job(job)
+        return job
 
-    def delete(self, batch_id: str) -> None:
+    def delete(self, batch_id: str | None = None) -> None:
         """Delete a batch operation (Gemini ``DELETE /v1beta/batches/{id}``)."""
 
-        name = self._batch_name(batch_id)
+        if batch_id is None:
+            batch_id = self._attached_batch_id
+        name = self._batch_name(self._validate_batch_id(batch_id))
         api_key = self._read_api_key()
         self._request(
             "DELETE",
@@ -413,8 +447,10 @@ class GeminiBatchProvider(BatchProvider):
             context="batch delete",
         )
 
-    def results(self, batch_id: str) -> list[BatchResult]:
-        name = self._batch_name(batch_id)
+    def results(self, batch_id: str | None = None) -> list[BatchResult]:
+        if batch_id is None:
+            batch_id = self._attached_batch_id
+        name = self._batch_name(self._validate_batch_id(batch_id))
         job = self.get(name)
         self._require_completed(job)
         secrets = self._optional_secrets()
@@ -471,6 +507,7 @@ class GeminiBatchProvider(BatchProvider):
                     f"Gemini batch result for {custom_id!r} is missing a 'response' object"
                 )
             results.append(self._parse_response(custom_id, response_obj, entry_raw))
+        self._record_results_usage(job, results)
         return results
 
     @staticmethod

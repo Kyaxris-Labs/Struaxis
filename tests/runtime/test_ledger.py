@@ -64,6 +64,17 @@ OUTPUT_KEYS = {
     "storage",
     "meta",
 }
+ARTIFACT_KEYS = {
+    "artifact_id",
+    "sha256",
+    "size",
+    "media_type",
+    "logical_name",
+    "relative_path",
+    "storage",
+    "meta",
+    "created_at",
+}
 EVENT_KEYS = {"event_id", "run_id", "node_name", "event_type", "message", "data", "created_at"}
 USAGE_KEYS = {
     "usage_id",
@@ -1229,3 +1240,140 @@ def test_concurrent_writes_from_multiple_connections(tmp_path: Path) -> None:
     finally:
         for led in ledgers:
             led.close()
+
+
+# ---------------------------------------------------------------------------
+# Artifact GC helpers
+# ---------------------------------------------------------------------------
+
+
+def test_live_cas_hashes_and_list_artifacts(ledger: Ledger) -> None:
+    ledger.create_run("run-1", "pipe")
+    n1 = ledger.create_node_run("run-1", "produce", "ck-1", "local")
+    n2 = ledger.create_node_run("run-1", "mirror", "ck-2", "local")
+    cas_ref = _ref_payload(sha256="a" * 64, logical_name="a.txt", meta={"k": 1})
+    ref_ref = _ref_payload(
+        sha256="b" * 64,
+        logical_name="b.bin",
+        storage="reference",
+        relative_path="data/b.bin",
+    )
+    ledger.record_output("run-1", n1, "cas", cas_ref)
+    ledger.record_output("run-1", n1, "ref", ref_ref)
+    ledger.copy_outputs(n1, n2)
+
+    # Reference artifacts are workspace files and never part of the CAS set.
+    assert ledger.live_cas_hashes() == {"a" * 64}
+
+    artifacts = ledger.list_artifacts()
+    assert len(artifacts) == 2
+    assert all(set(item) == ARTIFACT_KEYS for item in artifacts)
+    assert [item["artifact_id"] for item in artifacts] == sorted(
+        item["artifact_id"] for item in artifacts
+    )
+    by_logical = {item["logical_name"]: item for item in artifacts}
+    assert by_logical["a.txt"]["storage"] == "cas"
+    assert by_logical["a.txt"]["meta"] == {"k": 1}
+    assert by_logical["a.txt"]["sha256"] == "a" * 64
+    assert by_logical["b.bin"]["storage"] == "reference"
+    assert by_logical["b.bin"]["relative_path"] == "data/b.bin"
+    _assert_utc_z(by_logical["a.txt"]["created_at"])
+    assert ledger.unreferenced_artifacts() == []
+
+
+def test_prune_unreferenced_artifacts_dry_run_and_actual(ledger: Ledger) -> None:
+    ledger.create_run("run-1", "pipe")
+    n1 = ledger.create_node_run("run-1", "produce", "ck-1", "local")
+    n2 = ledger.create_node_run("run-1", "scratch", "ck-2", "local")
+    live = _ref_payload(sha256="a" * 64, logical_name="live.txt", meta={"keep": True})
+    orphan_cas = _ref_payload(sha256="b" * 64, logical_name="orphan.txt", size=7)
+    orphan_ref = _ref_payload(
+        sha256="c" * 64,
+        logical_name="orphan-ref.bin",
+        size=5,
+        storage="reference",
+        relative_path="data/orphan.bin",
+    )
+
+    ledger.record_output("run-1", n1, "live", live)
+    ledger.record_output("run-1", n1, "temp", orphan_cas)
+    # Re-mapping "temp" to the live artifact leaves orphan_cas unreferenced.
+    ledger.record_output("run-1", n1, "temp", live)
+    ledger.record_output("run-1", n2, "ref", orphan_ref)
+    ledger.reset_node_run(n2, clear_outputs=True)
+
+    assert ledger.live_cas_hashes() == {"a" * 64}
+    all_artifacts = ledger.list_artifacts()
+    assert len(all_artifacts) == 3
+    unreferenced = ledger.unreferenced_artifacts()
+    assert [item["logical_name"] for item in unreferenced] == ["orphan.txt", "orphan-ref.bin"]
+    orphan_ids = [item["artifact_id"] for item in unreferenced]
+
+    dry = ledger.prune_unreferenced_artifacts(dry_run=True)
+    assert dry["dry_run"] is True
+    assert dry["unreferenced"] == 2
+    assert dry["deleted"] == 0
+    assert dry["bytes"] == 12
+    assert dry["artifact_ids"] == orphan_ids
+    assert dry["hashes"] == ["b" * 64, "c" * 64]
+    assert len(ledger.list_artifacts()) == 3
+    assert len(ledger.unreferenced_artifacts()) == 2
+
+    pruned = ledger.prune_unreferenced_artifacts()
+    assert pruned["dry_run"] is False
+    assert pruned["unreferenced"] == 2
+    assert pruned["deleted"] == 2
+    assert pruned["bytes"] == 12
+    assert pruned["artifact_ids"] == orphan_ids
+    assert pruned["hashes"] == ["b" * 64, "c" * 64]
+    assert [item["logical_name"] for item in ledger.list_artifacts()] == ["live.txt"]
+    assert ledger.unreferenced_artifacts() == []
+    # Live outputs and outputs sharing the live artifact are intact.
+    assert ledger.get_output(n1, "live")["sha256"] == "a" * 64
+    assert ledger.get_output(n1, "temp")["sha256"] == "a" * 64
+    assert ledger.list_outputs(n2) == []
+    assert ledger.check_integrity() is True
+
+    again = ledger.prune_unreferenced_artifacts()
+    assert again == {
+        "dry_run": False,
+        "unreferenced": 0,
+        "deleted": 0,
+        "bytes": 0,
+        "artifact_ids": [],
+        "hashes": [],
+    }
+
+
+def test_prune_keeps_referenced_row_when_unreferenced_row_shares_sha(ledger: Ledger) -> None:
+    ledger.create_run("run-1", "pipe")
+    n1 = ledger.create_node_run("run-1", "live", "ck-1", "local")
+    n2 = ledger.create_node_run("run-1", "scratch", "ck-2", "local")
+    live = _ref_payload(sha256="d" * 64, logical_name="live-copy.txt", relative_path="out/live.txt")
+    duplicate = _ref_payload(
+        sha256="d" * 64, logical_name="duplicate.txt", relative_path="out/duplicate.txt"
+    )
+    ledger.record_output("run-1", n1, "out", live)
+    ledger.record_output("run-1", n2, "out", duplicate)
+    ledger.reset_node_run(n2, clear_outputs=True)
+
+    assert [item["logical_name"] for item in ledger.unreferenced_artifacts()] == ["duplicate.txt"]
+    report = ledger.prune_unreferenced_artifacts()
+    assert report["deleted"] == 1
+    assert report["hashes"] == ["d" * 64]
+    remaining = ledger.list_artifacts()
+    assert [item["logical_name"] for item in remaining] == ["live-copy.txt"]
+    assert ledger.get_output(n1, "out")["artifact_id"] == remaining[0]["artifact_id"]
+    # The shared sha is still live because a node output references it.
+    assert ledger.live_cas_hashes() == {"d" * 64}
+    assert ledger.check_integrity() is True
+
+
+def test_gc_helpers_fail_after_ledger_close(ledger: Ledger) -> None:
+    ledger.close()
+    with pytest.raises(LedgerError):
+        ledger.live_cas_hashes()
+    with pytest.raises(LedgerError):
+        ledger.list_artifacts()
+    with pytest.raises(LedgerError):
+        ledger.prune_unreferenced_artifacts(dry_run=True)

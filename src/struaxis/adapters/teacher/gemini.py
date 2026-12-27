@@ -10,6 +10,7 @@ from struaxis.adapters.teacher.openai_compatible import (
     TeacherResponseError,
     _BaseTeacher,
     _decode_response_json,
+    _prompt_cache_usage,
     _provider_config,
     _TeacherRequestError,
     _token_int,
@@ -92,11 +93,13 @@ def _gemini_usage(raw: Any) -> dict[str, int]:
         total_tokens = _token_int(raw.get("totalTokenCount"))
     else:
         total_tokens = prompt_tokens + completion_tokens
-    return {
+    usage = {
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "total_tokens": total_tokens,
     }
+    usage.update(_prompt_cache_usage(raw))
+    return usage
 
 
 def _block_reason(data: Mapping[str, Any]) -> str | None:

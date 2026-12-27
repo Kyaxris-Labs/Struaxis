@@ -1640,6 +1640,48 @@ def test_safe_stop_stops_and_releases_lease():
     assert plain.safe_stop("pod-6") == {"id": "pod-6", "status": "EXITED"}
 
 
+def test_guard_managed_start_stops_and_releases_lease_on_success_and_error(tmp_path):
+    from struaxis.ledger import Ledger
+
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    try:
+        fake = FakeRunpodClient(balance=10.0, billing_mode="PREPAID")
+        guard = RunpodBalanceGuard(fake, ledger=ledger)
+
+        with guard.managed_start("pod-7", hourly_cost=1.0, ttl_seconds=60) as lease:
+            assert lease.lease_id == "runpod:pod-7"
+            assert fake.starts == ["pod-7"]
+            assert fake.stops == []
+
+        assert fake.stops == ["pod-7"]
+        row = ledger.get_lease("runpod:pod-7")
+        assert row["status"] == "released"
+        assert row["metadata"]["reason"] == "finished"
+        assert row["metadata"]["stopped"] is True
+
+        with (
+            pytest.raises(RuntimeError, match="boom"),
+            guard.managed_start("pod-8", hourly_cost=1.0, ttl_seconds=60),
+        ):
+            raise RuntimeError("boom")
+
+        assert fake.starts == ["pod-7", "pod-8"]
+        assert fake.stops == ["pod-7", "pod-8"]
+        row = ledger.get_lease("runpod:pod-8")
+        assert row["status"] == "released"
+        assert row["metadata"]["reason"] == "error"
+
+        denied = RunpodBalanceGuard(
+            fake, RunpodGuardPolicy(min_balance_usd=50.0), ledger=ledger
+        )
+        with pytest.raises(RunpodGuardError), denied.managed_start("pod-9", hourly_cost=1.0):
+            pass  # pragma: no cover - preflight must raise
+        assert fake.starts == ["pod-7", "pod-8"]
+        assert ledger.get_lease("runpod:pod-9") is None
+    finally:
+        ledger.close()
+
+
 def test_guard_error_hierarchy_and_public_exports():
     import struaxis.adapters.runpod as runpod_pkg
 

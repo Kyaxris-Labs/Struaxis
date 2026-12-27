@@ -17,6 +17,7 @@ from struaxis.adapters.batch.base import (
     is_terminal_status,
     normalize_status,
 )
+from struaxis.adapters.batch.executor import BatchExecutor
 from struaxis.adapters.batch.gemini import GeminiBatchProvider
 from struaxis.adapters.batch.openai import OpenAIBatchProvider
 
@@ -26,6 +27,7 @@ __all__ = [
     "BatchAPIError",
     "BatchConfigError",
     "BatchError",
+    "BatchExecutor",
     "BatchJob",
     "BatchProvider",
     "BatchRequest",

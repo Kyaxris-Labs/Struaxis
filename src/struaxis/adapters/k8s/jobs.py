@@ -223,6 +223,339 @@ def _validate_resources(value: Any, field_name: str = "resources") -> dict[str, 
     return copied
 
 
+_TOLERATION_OPERATORS = frozenset({"Equal", "Exists"})
+_TOLERATION_EFFECTS = frozenset({"NoSchedule", "PreferNoSchedule", "NoExecute"})
+_VOLUME_SOURCE_KEYS = ("persistentVolumeClaim", "configMap", "secret", "emptyDir")
+_MOUNT_PROPAGATIONS = frozenset({"None", "HostToContainer", "Bidirectional"})
+
+
+def _validate_sequence(value: Any, field_name: str) -> Sequence[Any]:
+    if (
+        isinstance(value, (str, bytes, bytearray, Mapping))
+        or not isinstance(value, Sequence)
+    ):
+        raise KubernetesJobConfigError(f"{field_name} must be a sequence")
+    return value
+
+
+def _deep_copy_mapping_tree(value: Any, field_name: str) -> Any:
+    """Deep-copy a JSON-like value while validating mapping keys are strings."""
+
+    if isinstance(value, Mapping):
+        result: dict[str, Any] = {}
+        for key, child in value.items():
+            if not isinstance(key, str) or not key.strip():
+                raise KubernetesJobConfigError(
+                    f"{field_name} keys must be non-empty strings"
+                )
+            result[key] = _deep_copy_mapping_tree(child, field_name)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [_deep_copy_mapping_tree(child, field_name) for child in value]
+    if value is None or isinstance(value, (str, int, bool)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise KubernetesJobConfigError(f"{field_name} numbers must be finite")
+        return value
+    raise KubernetesJobConfigError(f"{field_name} must contain only JSON-like values")
+
+
+def _reject_unknown_keys(
+    mapping: Mapping[str, Any], allowed: set[str], field_name: str
+) -> None:
+    if any(key not in allowed for key in mapping):
+        allowed_text = ", ".join(sorted(allowed))
+        raise KubernetesJobConfigError(
+            f"{field_name} has unsupported keys; allowed: {allowed_text}"
+        )
+
+
+def _validate_env_from_names(value: Any, field_name: str) -> list[str]:
+    if (
+        isinstance(value, (str, bytes, bytearray, Mapping))
+        or not isinstance(value, Sequence)
+    ):
+        raise KubernetesJobConfigError(
+            f"{field_name} must be a sequence of DNS-1123 names"
+        )
+    names: list[str] = []
+    for index, item in enumerate(value):
+        if not isinstance(item, str):
+            raise KubernetesJobConfigError(f"{field_name}[{index}] must be a string")
+        names.append(_validate_dns1123_label(item, f"{field_name}[{index}]"))
+    return names
+
+
+def _validate_key_to_path_items(value: Any, field_name: str) -> list[dict[str, Any]]:
+    items_raw = _validate_sequence(value, field_name)
+    items: list[dict[str, Any]] = []
+    for index, item in enumerate(items_raw):
+        item_field = f"{field_name}[{index}]"
+        if not isinstance(item, Mapping):
+            raise KubernetesJobConfigError(f"{item_field} must be a mapping")
+        copied = _deep_copy_mapping_tree(item, item_field)
+        if not isinstance(copied, dict):
+            raise KubernetesJobConfigError(f"{item_field} must be a mapping")
+        _reject_unknown_keys(copied, {"key", "path", "mode"}, item_field)
+        for required in ("key", "path"):
+            if not isinstance(copied.get(required), str) or not copied[required].strip():
+                raise KubernetesJobConfigError(
+                    f"{item_field}.{required} must be a non-empty string"
+                )
+        if "mode" in copied:
+            copied["mode"] = _validate_non_negative_int(
+                copied["mode"], f"{item_field}.mode"
+            )
+        items.append(copied)
+    return items
+
+
+def _validate_volumes(value: Any, field_name: str = "volumes") -> list[dict[str, Any]]:
+    volumes_raw = _validate_sequence(value, field_name)
+    volumes: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    for index, item in enumerate(volumes_raw):
+        entry_field = f"{field_name}[{index}]"
+        if not isinstance(item, Mapping):
+            raise KubernetesJobConfigError(f"{entry_field} must be a mapping")
+        copied = _deep_copy_mapping_tree(item, entry_field)
+        if not isinstance(copied, dict):
+            raise KubernetesJobConfigError(f"{entry_field} must be a mapping")
+        allowed_top = {"name", *_VOLUME_SOURCE_KEYS}
+        if any(key not in allowed_top for key in copied):
+            raise KubernetesJobConfigError(
+                f"{entry_field} has unsupported keys; allowed: name, "
+                "persistentVolumeClaim, configMap, secret, emptyDir"
+            )
+        raw_name = copied.get("name")
+        if not isinstance(raw_name, str):
+            raise KubernetesJobConfigError(
+                f"{entry_field}.name must be a non-empty string"
+            )
+        name = _validate_dns1123_label(raw_name, f"{entry_field}.name")
+        if name in seen_names:
+            raise KubernetesJobConfigError(f"{entry_field}.name duplicates another volume")
+        seen_names.add(name)
+        sources = [key for key in _VOLUME_SOURCE_KEYS if key in copied]
+        if len(sources) != 1:
+            raise KubernetesJobConfigError(
+                f"{entry_field} must define exactly one volume source: "
+                "persistentVolumeClaim, configMap, secret or emptyDir"
+            )
+        source = sources[0]
+        source_field = f"{entry_field}.{source}"
+        raw_source = copied[source]
+        if not isinstance(raw_source, Mapping):
+            raise KubernetesJobConfigError(f"{source_field} must be a mapping")
+        source_spec = dict(raw_source)
+        if source == "persistentVolumeClaim":
+            _reject_unknown_keys(source_spec, {"claimName", "readOnly"}, source_field)
+            if not isinstance(source_spec.get("claimName"), str):
+                raise KubernetesJobConfigError(
+                    f"{source_field}.claimName must be a non-empty string"
+                )
+            source_spec["claimName"] = _validate_dns1123_label(
+                source_spec["claimName"], f"{source_field}.claimName"
+            )
+            if "readOnly" in source_spec and not isinstance(
+                source_spec["readOnly"], bool
+            ):
+                raise KubernetesJobConfigError(f"{source_field}.readOnly must be a boolean")
+        elif source == "configMap":
+            _reject_unknown_keys(
+                source_spec, {"name", "items", "defaultMode", "optional"}, source_field
+            )
+            if not isinstance(source_spec.get("name"), str):
+                raise KubernetesJobConfigError(
+                    f"{source_field}.name must be a non-empty string"
+                )
+            source_spec["name"] = _validate_dns1123_label(
+                source_spec["name"], f"{source_field}.name"
+            )
+            if "items" in source_spec:
+                source_spec["items"] = _validate_key_to_path_items(
+                    source_spec["items"], f"{source_field}.items"
+                )
+            if "defaultMode" in source_spec:
+                source_spec["defaultMode"] = _validate_non_negative_int(
+                    source_spec["defaultMode"], f"{source_field}.defaultMode"
+                )
+            if "optional" in source_spec and not isinstance(
+                source_spec["optional"], bool
+            ):
+                raise KubernetesJobConfigError(f"{source_field}.optional must be a boolean")
+        elif source == "secret":
+            _reject_unknown_keys(
+                source_spec,
+                {"secretName", "items", "defaultMode", "optional"},
+                source_field,
+            )
+            if not isinstance(source_spec.get("secretName"), str):
+                raise KubernetesJobConfigError(
+                    f"{source_field}.secretName must be a non-empty string"
+                )
+            source_spec["secretName"] = _validate_dns1123_label(
+                source_spec["secretName"], f"{source_field}.secretName"
+            )
+            if "items" in source_spec:
+                source_spec["items"] = _validate_key_to_path_items(
+                    source_spec["items"], f"{source_field}.items"
+                )
+            if "defaultMode" in source_spec:
+                source_spec["defaultMode"] = _validate_non_negative_int(
+                    source_spec["defaultMode"], f"{source_field}.defaultMode"
+                )
+            if "optional" in source_spec and not isinstance(
+                source_spec["optional"], bool
+            ):
+                raise KubernetesJobConfigError(f"{source_field}.optional must be a boolean")
+        else:  # emptyDir
+            _reject_unknown_keys(source_spec, {"medium", "sizeLimit"}, source_field)
+            if "medium" in source_spec and not isinstance(source_spec["medium"], str):
+                raise KubernetesJobConfigError(f"{source_field}.medium must be a string")
+            if "sizeLimit" in source_spec and (
+                not isinstance(source_spec["sizeLimit"], str)
+                or not source_spec["sizeLimit"].strip()
+            ):
+                raise KubernetesJobConfigError(
+                    f"{source_field}.sizeLimit must be a non-empty string"
+                )
+        copied[source] = source_spec
+        volumes.append(copied)
+    return volumes
+
+
+def _validate_volume_mounts(
+    value: Any, field_name: str = "volume_mounts"
+) -> list[dict[str, Any]]:
+    mounts_raw = _validate_sequence(value, field_name)
+    mounts: list[dict[str, Any]] = []
+    allowed = {
+        "name",
+        "mountPath",
+        "readOnly",
+        "mountPropagation",
+        "subPath",
+        "subPathExpr",
+    }
+    for index, item in enumerate(mounts_raw):
+        mount_field = f"{field_name}[{index}]"
+        if not isinstance(item, Mapping):
+            raise KubernetesJobConfigError(f"{mount_field} must be a mapping")
+        copied = _deep_copy_mapping_tree(item, mount_field)
+        if not isinstance(copied, dict):
+            raise KubernetesJobConfigError(f"{mount_field} must be a mapping")
+        _reject_unknown_keys(copied, allowed, mount_field)
+        raw_name = copied.get("name")
+        if not isinstance(raw_name, str):
+            raise KubernetesJobConfigError(
+                f"{mount_field}.name must be a non-empty string"
+            )
+        copied["name"] = _validate_dns1123_label(raw_name, f"{mount_field}.name")
+        raw_path = copied.get("mountPath")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise KubernetesJobConfigError(
+                f"{mount_field}.mountPath must be a non-empty string"
+            )
+        if ":" in raw_path:
+            raise KubernetesJobConfigError(
+                f"{mount_field}.mountPath must not contain ':'"
+            )
+        if "readOnly" in copied and not isinstance(copied["readOnly"], bool):
+            raise KubernetesJobConfigError(f"{mount_field}.readOnly must be a boolean")
+        if (
+            "mountPropagation" in copied
+            and copied["mountPropagation"] not in _MOUNT_PROPAGATIONS
+        ):
+            allowed_text = ", ".join(sorted(_MOUNT_PROPAGATIONS))
+            raise KubernetesJobConfigError(
+                f"{mount_field}.mountPropagation must be one of: {allowed_text}"
+            )
+        for key in ("subPath", "subPathExpr"):
+            if key in copied and (
+                not isinstance(copied[key], str) or not copied[key].strip()
+            ):
+                raise KubernetesJobConfigError(
+                    f"{mount_field}.{key} must be a non-empty string"
+                )
+        mounts.append(copied)
+    return mounts
+
+
+def _validate_tolerations(
+    value: Any, field_name: str = "tolerations"
+) -> list[dict[str, Any]]:
+    tolerations_raw = _validate_sequence(value, field_name)
+    tolerations: list[dict[str, Any]] = []
+    allowed = {"key", "operator", "value", "effect", "tolerationSeconds"}
+    for index, item in enumerate(tolerations_raw):
+        toleration_field = f"{field_name}[{index}]"
+        if not isinstance(item, Mapping):
+            raise KubernetesJobConfigError(f"{toleration_field} must be a mapping")
+        copied = _deep_copy_mapping_tree(item, toleration_field)
+        if not isinstance(copied, dict):
+            raise KubernetesJobConfigError(f"{toleration_field} must be a mapping")
+        _reject_unknown_keys(copied, allowed, toleration_field)
+        if "key" in copied and (
+            not isinstance(copied["key"], str) or not copied["key"].strip()
+        ):
+            raise KubernetesJobConfigError(
+                f"{toleration_field}.key must be a non-empty string"
+            )
+        if "operator" in copied and (
+            not isinstance(copied["operator"], str)
+            or copied["operator"] not in _TOLERATION_OPERATORS
+        ):
+            allowed_text = ", ".join(sorted(_TOLERATION_OPERATORS))
+            raise KubernetesJobConfigError(
+                f"{toleration_field}.operator must be one of: {allowed_text}"
+            )
+        if "value" in copied and not isinstance(copied["value"], str):
+            raise KubernetesJobConfigError(
+                f"{toleration_field}.value must be a string"
+            )
+        if "effect" in copied and (
+            not isinstance(copied["effect"], str)
+            or copied["effect"] not in _TOLERATION_EFFECTS
+        ):
+            allowed_text = ", ".join(sorted(_TOLERATION_EFFECTS))
+            raise KubernetesJobConfigError(
+                f"{toleration_field}.effect must be one of: {allowed_text}"
+            )
+        if "tolerationSeconds" in copied:
+            copied["tolerationSeconds"] = _validate_non_negative_int(
+                copied["tolerationSeconds"], f"{toleration_field}.tolerationSeconds"
+            )
+        tolerations.append(copied)
+    return tolerations
+
+
+def _validate_affinity(value: Any, field_name: str = "affinity") -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise KubernetesJobConfigError(f"{field_name} must be a mapping")
+    copied = _deep_copy_mapping_tree(value, field_name)
+    if not isinstance(copied, dict):
+        raise KubernetesJobConfigError(f"{field_name} must be a mapping")
+    return copied
+
+
+def _validate_mount_references(
+    volumes: Sequence[Mapping[str, Any]] | None,
+    volume_mounts: Sequence[Mapping[str, Any]] | None,
+) -> None:
+    if volume_mounts is None:
+        return
+    volume_names = {
+        str(volume.get("name")) for volume in (volumes or ()) if isinstance(volume, Mapping)
+    }
+    for index, mount in enumerate(volume_mounts):
+        if mount.get("name") not in volume_names:
+            raise KubernetesJobConfigError(
+                f"volume_mounts[{index}].name must match a declared volume in volumes"
+            )
+
+
 def build_label_selector(labels: Mapping[str, str]) -> str:
     """Build a deterministic Kubernetes label selector from a mapping."""
 
@@ -234,8 +567,10 @@ def build_label_selector(labels: Mapping[str, str]) -> str:
 class KubernetesJobConfig:
     """Configuration for :class:`KubernetesJobBackend`.
 
-    ``env`` values may contain secrets and are therefore excluded from reprs
-    and redacted in error messages.
+    ``env`` values may contain secrets; ``env`` and the pod/container content
+    references (``env_from_secrets``, ``env_from_config_maps``, ``volumes``,
+    ``volume_mounts``, ``tolerations`` and ``affinity``) are excluded from
+    reprs and never echoed in validation error messages.
     """
 
     namespace: str = "default"
@@ -251,6 +586,14 @@ class KubernetesJobConfig:
     image_pull_policy: str | None = None
     restart_policy: str = "Never"
     job_label: str = "job-name"
+    env_from_secrets: Sequence[str] | None = field(default=None, repr=False)
+    env_from_config_maps: Sequence[str] | None = field(default=None, repr=False)
+    volumes: Sequence[Mapping[str, Any]] | None = field(default=None, repr=False)
+    volume_mounts: Sequence[Mapping[str, Any]] | None = field(default=None, repr=False)
+    node_selector: Mapping[str, str] | None = None
+    tolerations: Sequence[Mapping[str, Any]] | None = field(default=None, repr=False)
+    affinity: Mapping[str, Any] | None = field(default=None, repr=False)
+    priority_class_name: str | None = None
 
     def __post_init__(self) -> None:
         namespace = _validate_dns1123_label(self.namespace, "namespace")
@@ -285,6 +628,39 @@ class KubernetesJobConfig:
             allowed = ", ".join(sorted(ALLOWED_RESTART_POLICIES))
             raise KubernetesJobConfigError(f"restart_policy must be one of: {allowed}")
         job_label = _validate_label_key(self.job_label, "job_label")
+        env_from_secrets = (
+            None
+            if self.env_from_secrets is None
+            else _validate_env_from_names(self.env_from_secrets, "env_from_secrets")
+        )
+        env_from_config_maps = (
+            None
+            if self.env_from_config_maps is None
+            else _validate_env_from_names(self.env_from_config_maps, "env_from_config_maps")
+        )
+        volumes = None if self.volumes is None else _validate_volumes(self.volumes)
+        volume_mounts = (
+            None
+            if self.volume_mounts is None
+            else _validate_volume_mounts(self.volume_mounts)
+        )
+        _validate_mount_references(volumes, volume_mounts)
+        node_selector = (
+            None
+            if self.node_selector is None
+            else _validate_str_mapping(self.node_selector, "node_selector")
+        )
+        tolerations = (
+            None
+            if self.tolerations is None
+            else _validate_tolerations(self.tolerations)
+        )
+        affinity = None if self.affinity is None else _validate_affinity(self.affinity)
+        priority_class_name = (
+            None
+            if self.priority_class_name is None
+            else _validate_non_empty_string(self.priority_class_name, "priority_class_name")
+        )
 
         object.__setattr__(self, "namespace", namespace)
         object.__setattr__(self, "name_prefix", name_prefix)
@@ -299,10 +675,24 @@ class KubernetesJobConfig:
             self, "ttl_seconds_after_finished", ttl_seconds_after_finished
         )
         object.__setattr__(self, "job_label", job_label)
+        object.__setattr__(self, "env_from_secrets", env_from_secrets)
+        object.__setattr__(self, "env_from_config_maps", env_from_config_maps)
+        object.__setattr__(self, "volumes", volumes)
+        object.__setattr__(self, "volume_mounts", volume_mounts)
+        object.__setattr__(self, "node_selector", node_selector)
+        object.__setattr__(self, "tolerations", tolerations)
+        object.__setattr__(self, "affinity", affinity)
+        object.__setattr__(self, "priority_class_name", priority_class_name)
 
     def __repr__(self) -> str:
         env_keys = tuple(sorted(self.env)) if self.env else ()
         label_keys = tuple(sorted(self.labels)) if self.labels else ()
+        volume_names = tuple(
+            volume.get("name")
+            for volume in (self.volumes or ())
+            if isinstance(volume, Mapping) and isinstance(volume.get("name"), str)
+        )
+        node_selector_keys = tuple(sorted(self.node_selector)) if self.node_selector else ()
         return (
             f"KubernetesJobConfig(namespace={self.namespace!r}, "
             f"name_prefix={self.name_prefix!r}, image={self.image!r}, "
@@ -311,7 +701,15 @@ class KubernetesJobConfig:
             f"active_deadline_seconds={self.active_deadline_seconds!r}, "
             f"ttl_seconds_after_finished={self.ttl_seconds_after_finished!r}, "
             f"image_pull_policy={self.image_pull_policy!r}, "
-            f"restart_policy={self.restart_policy!r}, job_label={self.job_label!r})"
+            f"restart_policy={self.restart_policy!r}, job_label={self.job_label!r}, "
+            f"env_from_secret_count={len(self.env_from_secrets or ())!r}, "
+            f"env_from_config_map_count={len(self.env_from_config_maps or ())!r}, "
+            f"volume_names={volume_names!r}, "
+            f"volume_mount_count={len(self.volume_mounts or ())!r}, "
+            f"node_selector_keys={node_selector_keys!r}, "
+            f"toleration_count={len(self.tolerations or ())!r}, "
+            f"has_affinity={self.affinity is not None!r}, "
+            f"priority_class_name={self.priority_class_name!r})"
         )
 
 
@@ -964,13 +1362,23 @@ class KubernetesJobBackend:
         ttl_seconds_after_finished: int | None = None,
         service_account: str | None = None,
         backoff_limit: int | None = None,
+        env_from_secrets: Sequence[str] | None = None,
+        env_from_config_maps: Sequence[str] | None = None,
+        volumes: Sequence[Mapping[str, Any]] | None = None,
+        volume_mounts: Sequence[Mapping[str, Any]] | None = None,
+        node_selector: Mapping[str, str] | None = None,
+        tolerations: Sequence[Mapping[str, Any]] | None = None,
+        affinity: Mapping[str, Any] | None = None,
+        priority_class_name: str | None = None,
     ) -> KubernetesJob:
         """Create a Batch v1 Job and return its normalized record.
 
-        Per-call ``env`` and ``labels`` are merged over config values (call
-        values win). ``resources`` and the numeric/string job options override
-        the config when provided. The manifest is passed to the API as a plain
-        dict matching the Kubernetes ``batch/v1`` Job schema.
+        Per-call ``env``, ``labels`` and ``node_selector`` are merged over
+        config values (call values win). ``resources``, ``env_from_*``,
+        ``volumes``, ``volume_mounts``, ``tolerations``, ``affinity`` and the
+        numeric/string job options override the config when provided. The
+        manifest is passed to the API as a plain dict matching the Kubernetes
+        ``batch/v1`` Job schema.
         """
 
         target = _validate_dns1123_label(name, "name")
@@ -994,6 +1402,35 @@ class KubernetesJobBackend:
         call_env = None if env is None else _validate_str_mapping(env, "env")
         call_labels = None if labels is None else _validate_labels(labels)
         call_resources = None if resources is None else _validate_resources(resources)
+        call_env_from_secrets = (
+            None
+            if env_from_secrets is None
+            else _validate_env_from_names(env_from_secrets, "env_from_secrets")
+        )
+        call_env_from_config_maps = (
+            None
+            if env_from_config_maps is None
+            else _validate_env_from_names(env_from_config_maps, "env_from_config_maps")
+        )
+        call_volumes = None if volumes is None else _validate_volumes(volumes)
+        call_volume_mounts = (
+            None if volume_mounts is None else _validate_volume_mounts(volume_mounts)
+        )
+        call_node_selector = (
+            None
+            if node_selector is None
+            else _validate_str_mapping(node_selector, "node_selector")
+        )
+        call_tolerations = (
+            None if tolerations is None else _validate_tolerations(tolerations)
+        )
+        call_affinity = None if affinity is None else _validate_affinity(affinity)
+        if priority_class_name is None:
+            resolved_priority_class_name = self.config.priority_class_name
+        else:
+            resolved_priority_class_name = _validate_non_empty_string(
+                priority_class_name, "priority_class_name"
+            )
 
         merged_env: dict[str, str] = dict(self.config.env or {})
         if call_env:
@@ -1007,6 +1444,48 @@ class KubernetesJobBackend:
             resolved_resources = copy.deepcopy(dict(self.config.resources))
         else:
             resolved_resources = None
+        if call_env_from_secrets is not None:
+            resolved_env_from_secrets = call_env_from_secrets
+        else:
+            resolved_env_from_secrets = list(self.config.env_from_secrets or ())
+        if call_env_from_config_maps is not None:
+            resolved_env_from_config_maps = call_env_from_config_maps
+        else:
+            resolved_env_from_config_maps = list(self.config.env_from_config_maps or ())
+        if call_volumes is not None:
+            resolved_volumes: list[dict[str, Any]] | None = call_volumes
+        elif self.config.volumes is not None:
+            resolved_volumes = copy.deepcopy(
+                [dict(volume) for volume in self.config.volumes]
+            )
+        else:
+            resolved_volumes = None
+        if call_volume_mounts is not None:
+            resolved_volume_mounts: list[dict[str, Any]] | None = call_volume_mounts
+        elif self.config.volume_mounts is not None:
+            resolved_volume_mounts = copy.deepcopy(
+                [dict(mount) for mount in self.config.volume_mounts]
+            )
+        else:
+            resolved_volume_mounts = None
+        _validate_mount_references(resolved_volumes, resolved_volume_mounts)
+        merged_node_selector: dict[str, str] = dict(self.config.node_selector or {})
+        if call_node_selector:
+            merged_node_selector.update(call_node_selector)
+        if call_tolerations is not None:
+            resolved_tolerations: list[dict[str, Any]] | None = call_tolerations
+        elif self.config.tolerations is not None:
+            resolved_tolerations = copy.deepcopy(
+                [dict(toleration) for toleration in self.config.tolerations]
+            )
+        else:
+            resolved_tolerations = None
+        if call_affinity is not None:
+            resolved_affinity: dict[str, Any] | None = call_affinity
+        elif self.config.affinity is not None:
+            resolved_affinity = copy.deepcopy(dict(self.config.affinity))
+        else:
+            resolved_affinity = None
 
         resolved_backoff = (
             self.config.backoff_limit
@@ -1046,14 +1525,34 @@ class KubernetesJobBackend:
             container["env"] = [
                 {"name": key, "value": merged_env[key]} for key in sorted(merged_env)
             ]
+        env_from: list[dict[str, Any]] = [
+            {"secretRef": {"name": name}} for name in resolved_env_from_secrets
+        ]
+        env_from.extend(
+            {"configMapRef": {"name": name}} for name in resolved_env_from_config_maps
+        )
+        if env_from:
+            container["envFrom"] = env_from
         if resolved_resources:
             container["resources"] = resolved_resources
+        if resolved_volume_mounts:
+            container["volumeMounts"] = resolved_volume_mounts
         if self.config.image_pull_policy is not None:
             container["imagePullPolicy"] = self.config.image_pull_policy
 
         pod_spec: dict[str, Any] = {"restartPolicy": self.config.restart_policy}
         if resolved_service_account is not None:
             pod_spec["serviceAccountName"] = resolved_service_account
+        if resolved_priority_class_name is not None:
+            pod_spec["priorityClassName"] = resolved_priority_class_name
+        if merged_node_selector:
+            pod_spec["nodeSelector"] = dict(merged_node_selector)
+        if resolved_tolerations:
+            pod_spec["tolerations"] = resolved_tolerations
+        if resolved_affinity:
+            pod_spec["affinity"] = resolved_affinity
+        if resolved_volumes:
+            pod_spec["volumes"] = resolved_volumes
         pod_spec["containers"] = [container]
 
         spec: dict[str, Any] = {"backoffLimit": resolved_backoff}

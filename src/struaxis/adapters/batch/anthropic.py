@@ -124,6 +124,12 @@ class AnthropicBatchProvider(BatchProvider):
         environ: Mapping[str, str] | None = None,
         sleep: Any = None,
         monotonic: Any = None,
+        ledger: Any = None,
+        run_id: str | None = None,
+        node_name: str | None = None,
+        input_cost_per_million: float | None = None,
+        output_cost_per_million: float | None = None,
+        budget: Any = None,
     ) -> None:
         super().__init__(
             api_key_env=api_key_env,
@@ -138,6 +144,12 @@ class AnthropicBatchProvider(BatchProvider):
             environ=environ,
             sleep=sleep,
             monotonic=monotonic,
+            ledger=ledger,
+            run_id=run_id,
+            node_name=node_name,
+            input_cost_per_million=input_cost_per_million,
+            output_cost_per_million=output_cost_per_million,
+            budget=budget,
         )
         if not isinstance(anthropic_version, str) or not anthropic_version.strip():
             raise BatchConfigError("anthropic_version must be a non-empty string")
@@ -297,10 +309,31 @@ class AnthropicBatchProvider(BatchProvider):
         params["messages"] = conversation
         return {"custom_id": request.custom_id, "params": params}
 
-    def submit(self, requests: Iterable[BatchRequest]) -> BatchJob:  # type: ignore[override]
+    def submit(  # type: ignore[override]
+        self,
+        requests: Iterable[BatchRequest],
+        *,
+        estimated_cost_usd: float | None = None,
+    ) -> BatchJob:
         items = self._validate_requests(requests)
-        body = {"requests": [self._build_entry(request) for request in items]}
+        entries = [self._build_entry(request) for request in items]
+        body = {"requests": entries}
         self._ensure_json_serializable(body, context="Anthropic batch payload")
+        models = {
+            entry["params"]["model"]
+            for entry in entries
+            if isinstance(entry.get("params"), Mapping)
+            and isinstance(entry["params"].get("model"), str)
+        }
+        if len(models) == 1:
+            batch_model: str | None = next(iter(models))
+        elif len(models) > 1:
+            batch_model = self.model or sorted(models)[0]
+        else:
+            batch_model = self.model
+        self._preflight_budget(
+            requests=len(items), estimated_cost_usd=estimated_cost_usd
+        )
 
         api_key = self._read_api_key()
         secrets = (api_key,)
@@ -313,10 +346,17 @@ class AnthropicBatchProvider(BatchProvider):
             context="batch create",
         )
         payload = self._json_object(response, context="batch create", secrets=secrets)
-        return self._parse_job(payload, secrets=secrets)
+        job = self._parse_job(payload, secrets=secrets)
+        self._note_submitted(
+            job,
+            custom_ids=[item.custom_id for item in items],
+            model=batch_model,
+            request_count=len(items),
+        )
+        return job
 
-    def get(self, batch_id: str) -> BatchJob:
-        batch_id = self._validate_batch_id(batch_id)
+    def get(self, batch_id: str | None = None) -> BatchJob:
+        batch_id = self._resolve_batch_id(batch_id)
         api_key = self._read_api_key()
         secrets = (api_key,)
         response = self._request(
@@ -327,10 +367,12 @@ class AnthropicBatchProvider(BatchProvider):
             context="batch retrieve",
         )
         payload = self._json_object(response, context="batch retrieve", secrets=secrets)
-        return self._parse_job(payload, secrets=secrets)
+        job = self._parse_job(payload, secrets=secrets)
+        self._note_job(job)
+        return job
 
-    def cancel(self, batch_id: str) -> BatchJob:
-        batch_id = self._validate_batch_id(batch_id)
+    def cancel(self, batch_id: str | None = None) -> BatchJob:
+        batch_id = self._resolve_batch_id(batch_id)
         api_key = self._read_api_key()
         secrets = (api_key,)
         response = self._request(
@@ -341,10 +383,12 @@ class AnthropicBatchProvider(BatchProvider):
             context="batch cancel",
         )
         payload = self._json_object(response, context="batch cancel", secrets=secrets)
-        return self._parse_job(payload, secrets=secrets)
+        job = self._parse_job(payload, secrets=secrets)
+        self._note_job(job)
+        return job
 
-    def results(self, batch_id: str) -> list[BatchResult]:
-        batch_id = self._validate_batch_id(batch_id)
+    def results(self, batch_id: str | None = None) -> list[BatchResult]:
+        batch_id = self._resolve_batch_id(batch_id)
         job = self.get(batch_id)
         self._require_completed(job)
 
@@ -360,7 +404,9 @@ class AnthropicBatchProvider(BatchProvider):
         rows = self._parse_jsonl(
             _response_text(response), context="batch results", secrets=secrets
         )
-        return [self._parse_result_line(row, secrets=secrets) for row in rows]
+        results = [self._parse_result_line(row, secrets=secrets) for row in rows]
+        self._record_results_usage(job, results)
+        return results
 
     def _parse_job(self, payload: Mapping[str, Any], *, secrets: Sequence[str]) -> BatchJob:
         raw = dict(payload)

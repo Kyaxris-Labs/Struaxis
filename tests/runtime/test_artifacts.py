@@ -705,3 +705,178 @@ def test_store_accepts_string_root_and_workspace(tmp_path):
     ref = store.put_file(source, reference=True)
     assert ref.relative_path == "f.txt"
     assert store.read_bytes(ref) == b"hi"
+
+
+# ---------------------------------------------------------------------------
+# store.py: inspection and garbage collection
+# ---------------------------------------------------------------------------
+
+
+def test_list_cas_blobs_stats_and_verify_cas(tmp_path):
+    store = _store(tmp_path)
+    first = store.put_bytes(b"alpha")
+    second = store.put_bytes(b"beta")
+    expected_shas = sorted([first.sha256, second.sha256])
+
+    blobs = store.list_cas_blobs()
+    assert [blob["sha256"] for blob in blobs] == expected_shas
+    assert all(set(blob) == {"sha256", "size", "path"} for blob in blobs)
+    for blob in blobs:
+        assert blob["path"] == str(store.blob_path(blob["sha256"]))
+        assert blob["size"] == store.blob_path(blob["sha256"]).stat().st_size
+
+    stats = store.cas_stats()
+    assert stats == {
+        "blobs": 2,
+        "bytes": len(b"alpha") + len(b"beta"),
+        "ignored": 0,
+        "root": str(tmp_path / "artifacts" / "sha256"),
+    }
+
+    verified = store.verify_cas()
+    assert verified["ok"] is True
+    assert verified["checked"] == 2
+    assert verified["valid"] == 2
+    assert verified["corrupt"] == []
+    assert verified["corrupt_hashes"] == []
+    assert verified["ignored"] == 0
+
+    blob = store.blob_path(first.sha256)
+    blob.write_bytes(b"alphX")  # same size, different content
+    broken = store.verify_cas()
+    assert broken["ok"] is False
+    assert broken["checked"] == 2
+    assert broken["valid"] == 1
+    assert broken["corrupt_hashes"] == [first.sha256]
+    assert len(broken["corrupt"]) == 1
+    entry = broken["corrupt"][0]
+    assert entry["sha256"] == first.sha256
+    assert entry["path"] == str(blob)
+    assert entry["size"] == len(b"alpha")
+    assert entry["actual_size"] == len(b"alphX")
+    assert entry["actual_sha256"] != first.sha256
+
+
+def test_garbage_collect_keeps_live_removes_unreferenced_and_ignores_malformed(tmp_path):
+    store = _store(tmp_path)
+    live = store.put_bytes(b"live blob")
+    dead = store.put_bytes(b"dead blob")
+    cas_root = tmp_path / "artifacts" / "sha256"
+
+    # Temp/invalid entries must be ignored and never deleted.
+    wrong_prefix = next(
+        candidate
+        for candidate in ("00", "11", "22", "33")
+        if candidate not in {live.sha256[:2], dead.sha256[:2]}
+    )
+    malformed = [
+        cas_root / "stray-file",
+        cas_root / ".incoming-abc.tmp",
+        cas_root / live.sha256[:2] / f".{live.sha256}.tmp",
+        cas_root / live.sha256[:2] / ("A" * 64),
+        cas_root / wrong_prefix / ("c" * 64),
+        cas_root / "zz" / ("d" * 64),
+    ]
+    for path in malformed:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"not a cas blob")
+    (cas_root / "zz" / "nested").mkdir()
+
+    blobs = store.list_cas_blobs()
+    assert [blob["sha256"] for blob in blobs] == sorted([live.sha256, dead.sha256])
+    stats = store.cas_stats()
+    assert stats["blobs"] == 2
+    assert stats["bytes"] == len(b"live blob") + len(b"dead blob")
+    assert stats["ignored"] == 6
+
+    dry = store.garbage_collect({live.sha256}, dry_run=True)
+    assert dry["dry_run"] is True
+    assert dry["scanned"] == 2
+    assert dry["kept"] == 1
+    assert dry["unreferenced"] == 1
+    assert dry["deleted"] == 0
+    assert dry["freed_bytes"] == 0
+    assert dry["unreferenced_bytes"] == len(b"dead blob")
+    assert dry["unreferenced_hashes"] == [dead.sha256]
+    assert dry["deleted_hashes"] == []
+    assert dry["ignored"] == 6
+    assert dry["errors"] == []
+    assert store.blob_path(dead.sha256).is_file()  # dry-run did not delete
+    assert store.blob_path(live.sha256).is_file()
+
+    collected = store.garbage_collect({live.sha256})
+    assert collected["dry_run"] is False
+    assert collected["scanned"] == 2
+    assert collected["kept"] == 1
+    assert collected["unreferenced"] == 1
+    assert collected["deleted"] == 1
+    assert collected["freed_bytes"] == len(b"dead blob")
+    assert collected["unreferenced_bytes"] == len(b"dead blob")
+    assert collected["deleted_hashes"] == [dead.sha256]
+    assert collected["unreferenced_hashes"] == [dead.sha256]
+    assert collected["ignored"] == 6
+    assert collected["errors"] == []
+    assert not store.blob_path(dead.sha256).exists()
+    assert store.read_bytes(live) == b"live blob"
+    assert store.list_cas_blobs()[0]["sha256"] == live.sha256
+    for path in malformed:
+        assert path.exists(), path
+
+    after = store.cas_stats()
+    assert after == {
+        "blobs": 1,
+        "bytes": len(b"live blob"),
+        "ignored": 6,
+        "root": str(cas_root),
+    }
+    assert store.verify_cas()["ok"] is True
+
+
+def test_garbage_collect_on_missing_or_empty_cas_root(tmp_path):
+    store = _store(tmp_path)
+    assert store.list_cas_blobs() == []
+    assert store.cas_stats() == {
+        "blobs": 0,
+        "bytes": 0,
+        "ignored": 0,
+        "root": str(tmp_path / "artifacts" / "sha256"),
+    }
+    verified = store.verify_cas()
+    assert verified["ok"] is True
+    assert verified["checked"] == 0
+    assert verified["valid"] == 0
+    assert verified["corrupt"] == []
+
+    report = store.garbage_collect(set())
+    assert report == {
+        "dry_run": False,
+        "scanned": 0,
+        "kept": 0,
+        "unreferenced": 0,
+        "deleted": 0,
+        "freed_bytes": 0,
+        "unreferenced_bytes": 0,
+        "ignored": 0,
+        "deleted_hashes": [],
+        "unreferenced_hashes": [],
+        "errors": [],
+    }
+
+    # A string live argument is treated as one digest, not iterated by char.
+    live = store.put_bytes(b"single live")
+    assert store.garbage_collect(live.sha256)["deleted"] == 0
+    assert store.garbage_collect(live.sha256)["kept"] == 1
+
+
+def test_garbage_collect_handles_live_digest_absent_and_bad_live_values(tmp_path):
+    store = _store(tmp_path)
+    orphan = store.put_bytes(b"orphan")
+    report = store.garbage_collect([None, 123, "missing-sha", "0" * 64, orphan.sha256])  # type: ignore[list-item]
+    assert report["deleted"] == 0
+    assert report["kept"] == 1
+    assert store.read_bytes(orphan) == b"orphan"
+
+    report2 = store.garbage_collect([None, 123])  # type: ignore[list-item]
+    assert report2["deleted"] == 1
+    assert report2["deleted_hashes"] == [orphan.sha256]
+    assert not store.blob_path(orphan.sha256).exists()

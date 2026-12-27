@@ -21,6 +21,7 @@ from struaxis.redaction import redact_text
 logger = logging.getLogger("struaxis.teacher")
 
 _USAGE_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens")
+_CACHE_USAGE_KEYS = ("cached_tokens", "cache_creation_tokens")
 _MAX_ERROR_BODY = 500
 
 
@@ -147,7 +148,13 @@ class TeacherRequest:
 
 @dataclass(frozen=True)
 class TeacherResponse:
-    """A normalized chat-completions response with cache and cost metadata."""
+    """A normalized chat-completions response with cache and cost metadata.
+
+    ``cached`` is true only for a local response-cache hit (which costs zero
+    and does not consume budget). ``cached_tokens`` and
+    ``cache_creation_tokens`` are optional provider-reported prompt-cache
+    counters, mirrored in ``usage`` under the same keys when reported.
+    """
 
     request_id: str | None
     content: str
@@ -157,6 +164,8 @@ class TeacherResponse:
     request_hash: str
     cached: bool = False
     finish_reason: str | None = None
+    cached_tokens: int | None = None
+    cache_creation_tokens: int | None = None
 
 
 def _normalize_json(value: Any) -> Any:
@@ -201,6 +210,48 @@ def _token_int(value: Any) -> int:
     return value
 
 
+def _optional_cache_token(raw: Mapping[str, Any], key: str) -> int | None:
+    if key not in raw:
+        return None
+    value = raw.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _prompt_cache_usage(raw: Mapping[str, Any]) -> dict[str, int]:
+    """Normalize provider-reported prompt-cache counters without changing core keys.
+
+    Recognizes already-normalized keys (``cached_tokens``/
+    ``cache_creation_tokens``) as well as OpenAI
+    ``prompt_tokens_details.cached_tokens``, Anthropic
+    ``cache_read_input_tokens``/``cache_creation_input_tokens`` and Gemini
+    ``cachedContentTokenCount``. Keys are only added when reported by the
+    provider so existing usage dictionaries remain unchanged for providers that
+    do not report prompt cache usage.
+    """
+
+    cache: dict[str, int] = {}
+    cached: int | None = None
+    for key in ("cached_tokens", "cache_read_input_tokens", "cachedContentTokenCount"):
+        candidate = _optional_cache_token(raw, key)
+        if candidate is not None:
+            cached = candidate
+            break
+    if cached is None:
+        details = raw.get("prompt_tokens_details")
+        if isinstance(details, Mapping):
+            cached = _optional_cache_token(details, "cached_tokens")
+    if cached is not None:
+        cache["cached_tokens"] = cached
+    for key in ("cache_creation_tokens", "cache_creation_input_tokens"):
+        creation = _optional_cache_token(raw, key)
+        if creation is not None:
+            cache["cache_creation_tokens"] = creation
+            break
+    return cache
+
+
 def _normalize_usage(raw: Any) -> dict[str, int]:
     if isinstance(raw, str):
         try:
@@ -209,7 +260,9 @@ def _normalize_usage(raw: Any) -> dict[str, int]:
             raw = None
     if not isinstance(raw, Mapping):
         raw = {}
-    return {key: _token_int(raw.get(key, 0)) for key in _USAGE_KEYS}
+    usage = {key: _token_int(raw.get(key, 0)) for key in _USAGE_KEYS}
+    usage.update(_prompt_cache_usage(raw))
+    return usage
 
 
 def _redacted_body(response: Any, secrets: Sequence[str], limit: int = _MAX_ERROR_BODY) -> str:
@@ -545,6 +598,8 @@ class _BaseTeacher:
             request_hash=hash_value,
             cached=False,
             finish_reason=finish_reason,
+            cached_tokens=usage.get("cached_tokens"),
+            cache_creation_tokens=usage.get("cache_creation_tokens"),
         )
         if self.budget is not None:
             record_response = getattr(self.budget, "record_response", None)
@@ -805,11 +860,17 @@ class _BaseTeacher:
             request_hash=request_hash_value,
             cached=True,
             finish_reason=finish_reason,
+            cached_tokens=usage.get("cached_tokens"),
+            cache_creation_tokens=usage.get("cache_creation_tokens"),
         )
 
     def _record_usage(self, response: TeacherResponse, *, cached: bool) -> None:
         if self.ledger is None or self.run_id is None:
             return
+        metadata: dict[str, Any] = {"request_hash": response.request_hash}
+        for key in _CACHE_USAGE_KEYS:
+            if key in response.usage:
+                metadata[key] = response.usage[key]
         self.ledger.record_usage(
             self.run_id,
             provider=self.config.provider,
@@ -819,7 +880,7 @@ class _BaseTeacher:
             cost_usd=0.0 if cached else response.cost_usd,
             node_name=self.node_name,
             cached=cached,
-            metadata={"request_hash": response.request_hash},
+            metadata=metadata,
         )
 
 

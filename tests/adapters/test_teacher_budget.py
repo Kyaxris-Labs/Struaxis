@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from struaxis.adapters.teacher import (
+    PersistentTeacherBudgetGuard,
     TeacherBudgetDecision,
     TeacherBudgetError,
     TeacherBudgetGuard,
@@ -401,3 +402,274 @@ def test_budget_decision_defaults_and_repr():
     assert decision.total_tokens == 0
     assert decision.estimated_cost_usd is None
     assert "TeacherBudgetDecision" in repr(decision)
+
+
+class _UsageLedger:
+    """Minimal ledger double supporting record_usage/list_usage."""
+
+    def __init__(self) -> None:
+        self.rows: list[dict[str, Any]] = []
+
+    def record_usage(
+        self,
+        run_id: str | None,
+        *,
+        provider: str,
+        model: str,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        cost_usd: float = 0.0,
+        cached: bool = False,
+        **_: Any,
+    ) -> None:
+        self.rows.append(
+            {
+                "run_id": run_id,
+                "provider": provider,
+                "model": model,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "cost_usd": cost_usd,
+                "cached": cached,
+            }
+        )
+
+    def list_usage(self, run_id: str | None = None) -> list[dict[str, Any]]:
+        if run_id is None:
+            return list(self.rows)
+        return [row for row in self.rows if row["run_id"] == run_id]
+
+
+class _SumOnlyLedger:
+    def __init__(self, summary: dict[str, Any]) -> None:
+        self.summary = summary
+        self.calls: list[str | None] = []
+
+    def sum_usage(self, run_id: str | None = None) -> dict[str, Any]:
+        self.calls.append(run_id)
+        return dict(self.summary)
+
+
+def test_persistent_budget_guard_seeds_from_ledger_filters_and_denies(tmp_path):
+    from struaxis.ledger import Ledger
+
+    ledger = Ledger(tmp_path / "ledger.sqlite")
+    try:
+        ledger.create_run("run-1", "pipe")
+        ledger.create_run("run-2", "pipe")
+        ledger.record_usage(
+            "run-1",
+            provider="openai",
+            model="gpt-a",
+            prompt_tokens=100,
+            completion_tokens=50,
+            cost_usd=0.004,
+        )
+        # Cached local response rows never consume budget, even if they carry tokens.
+        ledger.record_usage(
+            "run-1",
+            provider="openai",
+            model="gpt-a",
+            prompt_tokens=999,
+            completion_tokens=999,
+            cost_usd=5.0,
+            cached=True,
+        )
+        ledger.record_usage(
+            "run-2",
+            provider="anthropic",
+            model="claude-b",
+            prompt_tokens=200,
+            completion_tokens=100,
+            cost_usd=0.01,
+        )
+
+        guard = PersistentTeacherBudgetGuard(
+            TeacherBudgetPolicy(
+                max_requests=1,
+                max_input_tokens=100,
+                max_output_tokens=50,
+                max_total_tokens=150,
+            ),
+            ledger=ledger,
+            run_id="run-1",
+        )
+        assert guard.snapshot() == {
+            "spend_usd": pytest.approx(0.004),
+            "requests": 1,
+            "input_tokens": 100,
+            "output_tokens": 50,
+            "total_tokens": 150,
+        }
+        decision = guard.preflight()
+        assert decision.allowed is False
+        assert any("max_requests" in reason for reason in decision.reasons)
+        with pytest.raises(TeacherBudgetError):
+            guard.require_preflight()
+
+        all_runs = PersistentTeacherBudgetGuard(TeacherBudgetPolicy(), ledger=ledger)
+        assert all_runs.snapshot() == {
+            "spend_usd": pytest.approx(0.014),
+            "requests": 2,
+            "input_tokens": 300,
+            "output_tokens": 150,
+            "total_tokens": 450,
+        }
+
+        filtered = PersistentTeacherBudgetGuard(
+            TeacherBudgetPolicy(max_requests=2),
+            ledger=ledger,
+            provider="anthropic",
+            model="claude-b",
+        )
+        assert filtered.snapshot() == {
+            "spend_usd": pytest.approx(0.01),
+            "requests": 1,
+            "input_tokens": 200,
+            "output_tokens": 100,
+            "total_tokens": 300,
+        }
+        assert filtered.preflight(requests=1).allowed is True
+        assert filtered.preflight(requests=2).allowed is False
+
+        by_run = PersistentTeacherBudgetGuard(
+            TeacherBudgetPolicy(max_requests=2), ledger=ledger, run_id="run-2"
+        )
+        assert by_run.requests == 1
+        assert by_run.input_tokens == 200
+        ledger.record_usage(
+            "run-2",
+            provider="anthropic",
+            model="claude-b",
+            prompt_tokens=1,
+            completion_tokens=1,
+            cost_usd=0.002,
+        )
+        assert by_run.requests == 1  # no automatic ledger polling
+        refreshed = by_run.refresh_from_ledger()
+        assert refreshed["requests"] == 2
+        assert refreshed["input_tokens"] == 201
+        assert refreshed["output_tokens"] == 101
+        assert refreshed["total_tokens"] == 302
+        assert refreshed["spend_usd"] == pytest.approx(0.012)
+
+        no_match = PersistentTeacherBudgetGuard(
+            TeacherBudgetPolicy(), ledger=ledger, provider="missing"
+        )
+        assert no_match.snapshot()["requests"] == 0
+
+        spend_guard = PersistentTeacherBudgetGuard(
+            TeacherBudgetPolicy(max_spend_usd=0.004),
+            ledger=ledger,
+            provider="openai",
+            model="gpt-a",
+        )
+        assert spend_guard.preflight(estimated_cost_usd=0.0).allowed is True
+        assert spend_guard.preflight(estimated_cost_usd=0.001).allowed is False
+        with pytest.raises(TeacherBudgetError, match="max_spend_usd"):
+            spend_guard.require_preflight(estimated_cost_usd=0.001)
+    finally:
+        ledger.close()
+
+
+def test_persistent_budget_guard_does_not_double_count_shared_teacher_ledger():
+    from struaxis.adapters.teacher import (
+        LedgerTeacherBudgetGuard,
+        PersistentTeacherBudgetGuard,
+    )
+
+    assert LedgerTeacherBudgetGuard is PersistentTeacherBudgetGuard
+    ledger = _UsageLedger()
+    policy = TeacherBudgetPolicy(max_requests=5)
+    guard = PersistentTeacherBudgetGuard(policy, ledger=ledger)
+    response = TeacherResponse(
+        request_id="r1",
+        content="ok",
+        model="m",
+        usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        cost_usd=0.002,
+        request_hash="h",
+    )
+    # Simulate a teacher client recording locally and persisting to the same ledger.
+    guard.record_response(response)
+    ledger.record_usage(
+        "run-1",
+        provider="openai",
+        model="m",
+        prompt_tokens=10,
+        completion_tokens=5,
+        cost_usd=0.002,
+    )
+    assert guard.snapshot() == {
+        "spend_usd": pytest.approx(0.002),
+        "requests": 1,
+        "input_tokens": 10,
+        "output_tokens": 5,
+        "total_tokens": 15,
+    }
+    # Explicit refresh is a replace, so it stays consistent rather than doubling.
+    refreshed = guard.refresh_from_ledger()
+    assert refreshed == guard.snapshot()
+    assert guard.requests == 1
+    assert guard.total_tokens == 15
+
+    second_process_guard = PersistentTeacherBudgetGuard(policy, ledger=ledger)
+    assert second_process_guard.requests == 1
+    assert second_process_guard.spend_usd == pytest.approx(0.002)
+
+
+def test_persistent_budget_guard_sum_only_fallback_local_mode_and_validation():
+    ledger = _SumOnlyLedger(
+        {
+            "prompt_tokens": 40,
+            "completion_tokens": 10,
+            "total_tokens": 50,
+            "cost_usd": 0.25,
+            "calls": 3,
+            "cache_hits": 1,
+        }
+    )
+    guard = PersistentTeacherBudgetGuard(
+        TeacherBudgetPolicy(max_requests=2), ledger=ledger, run_id="r1"
+    )
+    assert guard.snapshot() == {
+        "spend_usd": pytest.approx(0.25),
+        "requests": 2,
+        "input_tokens": 40,
+        "output_tokens": 10,
+        "total_tokens": 50,
+    }
+    assert ledger.calls == ["r1"]
+    with pytest.raises(TeacherBudgetError, match="max_requests"):
+        guard.require_preflight()
+    with pytest.raises(TeacherConfigError, match="list_usage"):
+        PersistentTeacherBudgetGuard(
+            TeacherBudgetPolicy(), ledger=ledger, provider="openai"
+        )
+
+    local = PersistentTeacherBudgetGuard(TeacherBudgetPolicy(max_requests=1))
+    assert local.ledger is None
+    local.record(requests=1, prompt_tokens=2, completion_tokens=1, cost_usd=0.01)
+    assert local.requests == 1
+    with pytest.raises(TeacherBudgetError):
+        local.require_preflight()
+
+    with pytest.raises(TeacherConfigError):
+        PersistentTeacherBudgetGuard(TeacherBudgetPolicy(), ledger=object())
+    for kwargs in ({"run_id": ""}, {"provider": "  "}, {"model": 5}):
+        with pytest.raises(TeacherConfigError):
+            PersistentTeacherBudgetGuard(TeacherBudgetPolicy(), **kwargs)  # type: ignore[arg-type]
+
+    class BadLedger:
+        def list_usage(self, run_id: str | None = None) -> list[dict[str, Any]]:
+            return [{"prompt_tokens": -1}]
+
+    with pytest.raises(TeacherConfigError):
+        PersistentTeacherBudgetGuard(TeacherBudgetPolicy(), ledger=BadLedger())
+
+    class BadSumLedger:
+        def sum_usage(self, run_id: str | None = None) -> dict[str, Any]:
+            return {"prompt_tokens": 1, "completion_tokens": 1, "cost_usd": "bad"}
+
+    with pytest.raises(TeacherConfigError):
+        PersistentTeacherBudgetGuard(TeacherBudgetPolicy(), ledger=BadSumLedger())

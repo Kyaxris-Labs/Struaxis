@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import traceback
+import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime, timedelta, timezone
@@ -1482,3 +1483,458 @@ def test_missing_httpx_error_is_not_raised_when_client_is_injected():
         assert store.get_bytes("key.txt") == b"ok"
     finally:
         client.close()
+
+
+# ---------------------------------------------------------------------------
+# Multipart uploads, streaming downloads and byte ranges
+# ---------------------------------------------------------------------------
+
+
+class MultipartS3:
+    """In-memory S3 handler supporting Create/UploadPart/Complete/Abort multipart."""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, dict[str, Any]] = {}
+        self.requests: list[Any] = []
+        self.uploads: dict[str, dict[str, Any]] = {}
+        self.aborted: list[str] = []
+        self.fail_part: int | None = None
+        self.fail_complete = False
+        self.next_upload = 1
+        self.prefix = "/test-bucket/"
+
+    def key_for(self, request: Any) -> str:
+        path = raw_path(request)
+        assert path.startswith(self.prefix), path
+        return unquote(path[len(self.prefix):])
+
+    def __call__(self, request: Any) -> Any:
+        self.requests.append(request)
+        key = self.key_for(request)
+        params = dict(request.url.params)
+        if request.method == "POST" and "uploads" in params:
+            upload_id = f"upload-{self.next_upload}"
+            self.next_upload += 1
+            self.uploads[upload_id] = {
+                "key": key,
+                "parts": {},
+                "content_type": request.headers.get("content-type"),
+            }
+            body = (
+                '<InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                f"<Bucket>test-bucket</Bucket><Key>{key}</Key>"
+                f"<UploadId>{upload_id}</UploadId>"
+                "</InitiateMultipartUploadResult>"
+            )
+            return httpx.Response(200, text=body)
+        if request.method == "PUT" and "uploadId" in params:
+            upload_id = params["uploadId"]
+            part_number = int(params["partNumber"])
+            if self.fail_part == part_number:
+                return httpx.Response(
+                    500,
+                    text="<Error><Code>InternalError</Code><Message>part failed</Message></Error>",
+                )
+            upload = self.uploads[upload_id]
+            upload["parts"][part_number] = request.content
+            return httpx.Response(200, headers={"etag": f'"part-{part_number}-etag"'})
+        if request.method == "POST" and "uploadId" in params:
+            upload_id = params["uploadId"]
+            if self.fail_complete:
+                return httpx.Response(
+                    500,
+                    text="<Error><Code>InternalError</Code><Message>complete failed</Message></Error>",
+                )
+            upload = self.uploads.pop(upload_id)
+            data = b"".join(upload["parts"][n] for n in sorted(upload["parts"]))
+            self.objects[key] = {
+                "data": data,
+                "etag": "multipart-etag",
+                "content_type": upload["content_type"],
+            }
+            return httpx.Response(200, text="<CompleteMultipartUploadResult/>")
+        if request.method == "DELETE" and "uploadId" in params:
+            upload_id = params["uploadId"]
+            self.aborted.append(upload_id)
+            self.uploads.pop(upload_id, None)
+            return httpx.Response(204)
+        if request.method == "GET":
+            obj = self.objects.get(key)
+            if obj is None:
+                return httpx.Response(404, text=NOT_FOUND_XML)
+            return httpx.Response(200, content=obj["data"])
+        raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+
+class _StreamingResponse:
+    status_code = 200
+    headers: dict[str, str] = {}
+
+    @property
+    def content(self) -> bytes:
+        raise AssertionError("get_file must stream via iter_bytes()")
+
+    def iter_bytes(self) -> Any:
+        yield b"chunk-one"
+        yield b"chunk-two"
+        yield b"chunk-three"
+
+
+class _RaisingStreamingResponse:
+    status_code = 200
+    headers: dict[str, str] = {}
+
+    def iter_bytes(self) -> Any:
+        yield b"partial"
+        raise httpx.ReadTimeout(f"timed out with key {SECRET_KEY}")
+
+
+class _StreamingContext:
+    def __init__(self, response: Any) -> None:
+        self.response = response
+
+    def __enter__(self) -> Any:
+        return self.response
+
+    def __exit__(self, *args: Any) -> bool:
+        return False
+
+
+class _StreamingClient:
+    def __init__(self, response: Any = None) -> None:
+        self.response = response if response is not None else _StreamingResponse()
+        self.calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    def request(self, method: str, url: str, **kwargs: Any) -> Any:
+        raise AssertionError("get_file should use stream() when available")
+
+    def stream(self, method: str, url: str, **kwargs: Any) -> _StreamingContext:
+        self.calls.append((method, url, kwargs))
+        return _StreamingContext(self.response)
+
+
+class _WholeBytesClient:
+    def __init__(self, response: Any) -> None:
+        self.response = response
+        self.calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    def request(self, method: str, url: str, **kwargs: Any) -> Any:
+        self.calls.append((method, url, kwargs))
+        return self.response
+
+
+def test_multipart_configuration_defaults_and_validation():
+    with open_store(MemoryS3()) as store:
+        assert store.multipart_threshold == 8 * 1024 * 1024
+        assert store.part_size == 8 * 1024 * 1024
+
+    valid = S3ObjectStore(
+        make_config(),
+        multipart_threshold=1,
+        part_size=5 * 1024 * 1024,
+    )
+    assert valid.part_size == 5 * 1024 * 1024
+    assert "part_size" in repr(valid)
+    assert "multipart_threshold" in repr(valid)
+
+    config = make_config(multipart_threshold=7, part_size=5 * 1024 * 1024)
+    assert config.multipart_threshold == 7
+    assert config.part_size == 5 * 1024 * 1024
+    configured = S3ObjectStore(config)
+    assert configured.multipart_threshold == 7
+    assert configured.part_size == 5 * 1024 * 1024
+    for config_overrides in (
+        {"part_size": 5 * 1024 * 1024 - 1},
+        {"multipart_threshold": 0},
+    ):
+        with pytest.raises(ValueError):
+            make_config(**config_overrides)
+
+    for kwargs in (
+        {"part_size": 5 * 1024 * 1024 - 1},
+        {"part_size": 0},
+        {"part_size": True},
+        {"part_size": "8388608"},
+        {"multipart_threshold": 0},
+        {"multipart_threshold": -1},
+        {"multipart_threshold": True},
+        {"multipart_threshold": "8388608"},
+    ):
+        with pytest.raises(ValueError):
+            S3ObjectStore(make_config(), **kwargs)
+
+
+def test_put_file_uses_single_put_below_threshold_and_single_part_multipart_at_threshold(
+    tmp_path: Path,
+):
+    source = tmp_path / "small.bin"
+    source.write_bytes(b"12345")
+    handler = MemoryS3()
+    with open_store(handler, multipart_threshold=6) as store:
+        store.put_file("small.bin", source)
+    assert [request.method for request in handler.requests] == ["PUT"]
+    assert handler.objects["small.bin"]["data"] == b"12345"
+
+    multipart_handler = MultipartS3()
+    with open_store(
+        multipart_handler, multipart_threshold=5, part_size=5 * 1024 * 1024
+    ) as store:
+        store.put_file("small.bin", source)
+    assert [request.method for request in multipart_handler.requests] == [
+        "POST",
+        "PUT",
+        "POST",
+    ]
+    complete = multipart_handler.requests[-1]
+    root = ET.fromstring(complete.content)
+    part_rows = list(root.findall("Part"))
+    assert len(part_rows) == 1
+    assert part_rows[0].findtext("PartNumber") == "1"
+    assert part_rows[0].findtext("ETag") == '"part-1-etag"'
+    assert multipart_handler.objects["small.bin"]["data"] == b"12345"
+
+
+def test_put_file_multipart_uploads_parts_headers_xml_and_round_trips(tmp_path: Path):
+    part_size = 5 * 1024 * 1024
+    tail = b"tail-bytes"
+    data = (b"a" * part_size) + tail
+    source = tmp_path / "large.bin"
+    source.write_bytes(data)
+    handler = MultipartS3()
+    with open_store(
+        handler, multipart_threshold=part_size, part_size=part_size
+    ) as store:
+        store.put_file("big/blob.bin", source, content_type="application/octet-stream")
+
+    assert [request.method for request in handler.requests] == [
+        "POST",
+        "PUT",
+        "PUT",
+        "POST",
+    ]
+    create, put1, put2, complete = handler.requests
+    assert raw_query(create) == "uploads="
+    assert create.headers["content-type"] == "application/octet-stream"
+    assert dict(put1.url.params) == {"partNumber": "1", "uploadId": "upload-1"}
+    assert dict(put2.url.params) == {"partNumber": "2", "uploadId": "upload-1"}
+    assert put1.headers["content-length"] == str(part_size)
+    assert put1.content == data[:part_size]
+    assert put2.headers["content-length"] == str(len(tail))
+    assert put2.content == tail
+    assert dict(complete.url.params) == {"uploadId": "upload-1"}
+    assert complete.headers["content-type"] == "application/xml"
+    root = ET.fromstring(complete.content)
+    assert root.tag == "CompleteMultipartUpload"
+    parts = [
+        (part.findtext("PartNumber"), part.findtext("ETag")) for part in root.findall("Part")
+    ]
+    assert parts == [("1", '"part-1-etag"'), ("2", '"part-2-etag"')]
+    assert handler.objects["big/blob.bin"]["data"] == data
+    assert handler.objects["big/blob.bin"]["content_type"] == "application/octet-stream"
+    assert handler.aborted == []
+    for request in handler.requests:
+        verify_sigv4_request(request)
+
+
+def test_put_file_multipart_aborts_on_part_and_complete_failure(tmp_path: Path):
+    part_size = 5 * 1024 * 1024
+    source = tmp_path / "large.bin"
+    source.write_bytes((b"a" * part_size) + b"z" * 10)
+
+    handler = MultipartS3()
+    handler.fail_part = 2
+    with (
+        open_store(handler, multipart_threshold=1, part_size=part_size) as store,
+        pytest.raises(ObjectStoreError) as excinfo,
+    ):
+        store.put_file("big/fail.bin", source)
+    assert excinfo.value.status_code == 500
+    assert handler.aborted == ["upload-1"]
+    assert [request.method for request in handler.requests] == [
+        "POST",
+        "PUT",
+        "PUT",
+        "DELETE",
+    ]
+    assert dict(handler.requests[-1].url.params) == {"uploadId": "upload-1"}
+    assert "big/fail.bin" not in handler.objects
+    for request in handler.requests:
+        verify_sigv4_request(request)
+
+    complete_handler = MultipartS3()
+    complete_handler.fail_complete = True
+    tiny = tmp_path / "tiny.bin"
+    tiny.write_bytes(b"tiny")
+    with (
+        open_store(complete_handler, multipart_threshold=1, part_size=part_size) as store,
+        pytest.raises(ObjectStoreError) as excinfo2,
+    ):
+        store.put_file("big/complete-fail.bin", tiny)
+    assert excinfo2.value.status_code == 500
+    assert complete_handler.aborted == ["upload-1"]
+    assert [request.method for request in complete_handler.requests] == [
+        "POST",
+        "PUT",
+        "POST",
+        "DELETE",
+    ]
+    assert complete_handler.uploads == {}
+    assert "big/complete-fail.bin" not in complete_handler.objects
+
+
+def test_get_file_streams_chunks_atomically(tmp_path: Path):
+    client = _StreamingClient()
+    store = S3ObjectStore(make_config(), client=client, environ=default_env())
+    destination = tmp_path / "out" / "blob.bin"
+    destination.parent.mkdir(parents=True)
+    destination.write_bytes(b"old-content")
+
+    store.get_file("dir/stream.bin", destination)
+
+    assert destination.read_bytes() == b"chunk-onechunk-twochunk-three"
+    assert sorted(path.name for path in destination.parent.iterdir()) == ["blob.bin"]
+    assert len(client.calls) == 1
+    method, url, kwargs = client.calls[0]
+    assert method == "GET"
+    assert url == "https://s3.example.test/test-bucket/dir/stream.bin"
+    assert "authorization" in kwargs["headers"]
+    assert kwargs["headers"]["x-amz-content-sha256"] == EMPTY_SHA256
+
+
+def test_get_file_stream_failure_is_atomic_and_redacts_transport_errors(tmp_path: Path):
+    client = _StreamingClient(_RaisingStreamingResponse())
+    store = S3ObjectStore(make_config(), client=client, environ=default_env())
+    destination = tmp_path / "out.bin"
+    destination.write_bytes(b"keep-me")
+
+    with pytest.raises(ObjectStoreTimeoutError) as excinfo:
+        store.get_file("dir/fail.bin", destination)
+
+    assert destination.read_bytes() == b"keep-me"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["out.bin"]
+    message = str(excinfo.value)
+    assert SECRET_KEY not in message
+    assert REDACTED in message
+
+
+def test_get_file_falls_back_to_whole_bytes_client(tmp_path: Path):
+    response = SimpleNamespace(status_code=200, content=b"whole-bytes-body", headers={})
+    client = _WholeBytesClient(response)
+    store = S3ObjectStore(make_config(), client=client, environ=default_env())
+    target = tmp_path / "nested" / "file.bin"
+    store.get_file("dir/file.bin", target)
+
+    assert target.read_bytes() == b"whole-bytes-body"
+    assert len(client.calls) == 1
+    assert client.calls[0][0] == "GET"
+
+    missing = SimpleNamespace(
+        status_code=404, content=NOT_FOUND_XML.encode("utf-8"), headers={}
+    )
+    store2 = S3ObjectStore(
+        make_config(), client=_WholeBytesClient(missing), environ=default_env()
+    )
+    absent = tmp_path / "nested" / "absent.bin"
+    with pytest.raises(ObjectNotFoundError):
+        store2.get_file("dir/absent.bin", absent)
+    assert not absent.exists()
+
+
+def test_get_range_sends_signed_range_header_and_validates_content_range():
+    seen: list[Any] = []
+
+    def handler(request: Any) -> Any:
+        seen.append(request)
+        return httpx.Response(
+            206,
+            content=b"cdef",
+            headers={"Content-Range": "bytes 2-5/10"},
+        )
+
+    with open_store(handler) as store:
+        assert store.get_range("dir/file.bin", 2, 5) == b"cdef"
+
+    assert len(seen) == 1
+    request = seen[0]
+    assert request.headers["range"] == "bytes=2-5"
+    verify_sigv4_request(request)
+    assert str(request.url) == "https://s3.example.test/test-bucket/dir/file.bin"
+
+
+def test_get_range_validates_arguments_and_rejects_bad_responses():
+    calls: list[Any] = []
+
+    def handler(request: Any) -> Any:
+        calls.append(request)
+        return httpx.Response(
+            200,
+            content=b"abc",
+            headers={"Content-Range": "bytes 0-2/3"},
+        )
+
+    with open_store(handler) as store:
+        for args in (
+            ("k", -1, 0),
+            ("k", 0, -1),
+            ("k", True, 1),
+            ("k", 0, True),
+            ("k", 1.5, 2),
+            ("k", 5, 4),
+            ("k", "0", 1),
+        ):
+            with pytest.raises(ValueError):
+                store.get_range(*args)  # type: ignore[arg-type]
+        assert calls == []
+        with pytest.raises(ObjectStoreError) as excinfo:
+            store.get_range("k", 0, 2)
+        assert "206" in str(excinfo.value)
+
+    def missing_range(request: Any) -> Any:
+        return httpx.Response(206, content=b"ab")
+
+    with (
+        open_store(missing_range) as store,
+        pytest.raises(ObjectStoreError, match="Content-Range"),
+    ):
+        store.get_range("k", 0, 1)
+
+    def wrong_range(request: Any) -> Any:
+        return httpx.Response(
+            206, content=b"ab", headers={"Content-Range": "bytes 3-4/10"}
+        )
+
+    with open_store(wrong_range) as store, pytest.raises(ObjectStoreError):
+        store.get_range("k", 0, 1)
+
+    def short_range(request: Any) -> Any:
+        return httpx.Response(
+            206, content=b"a", headers={"Content-Range": "bytes 0-1/10"}
+        )
+
+    with open_store(short_range) as store, pytest.raises(ObjectStoreError):
+        store.get_range("k", 0, 1)
+
+    def leaky_range(request: Any) -> Any:
+        return httpx.Response(
+            206, content=b"a", headers={"Content-Range": f"bytes {SECRET_KEY}"}
+        )
+
+    with open_store(leaky_range) as store, pytest.raises(ObjectStoreError) as excinfo3:
+        store.get_range("k", 0, 0)
+    assert SECRET_KEY not in str(excinfo3.value)
+    assert SECRET_KEY not in repr(excinfo3.value)
+
+
+def test_retry_after_header_overrides_backoff_for_retryable_response():
+    sleeps: list[float] = []
+    responses = [
+        httpx.Response(429, headers={"Retry-After": "3"}, text="slow down"),
+        httpx.Response(200, content=b"ok"),
+    ]
+
+    def handler(request: Any) -> Any:
+        return responses.pop(0)
+
+    with open_store(handler, sleep=sleeps.append, max_retries=1) as store:
+        assert store.get_bytes("key") == b"ok"
+    assert sleeps == [3.0]

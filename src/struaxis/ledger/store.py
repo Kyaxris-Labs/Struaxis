@@ -122,6 +122,30 @@ def _artifact_mapping(ref: Any) -> Mapping[str, Any]:
     return data
 
 
+def _artifact_from_row(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "artifact_id": int(row["artifact_id"]),
+        "sha256": row["sha256"],
+        "size": int(row["size"]),
+        "media_type": row["media_type"],
+        "logical_name": row["logical_name"],
+        "relative_path": row["relative_path"],
+        "storage": row["storage"],
+        "meta": _loads(row["meta_json"], {}),
+        "created_at": row["created_at"],
+    }
+
+
+_UNREFERENCED_ARTIFACTS_SQL = """
+SELECT a.*
+FROM artifacts AS a
+WHERE NOT EXISTS (
+    SELECT 1 FROM node_outputs AS no WHERE no.artifact_id = a.artifact_id
+)
+ORDER BY a.artifact_id ASC
+"""
+
+
 def _output_from_row(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "name": row["name"],
@@ -761,6 +785,87 @@ class Ledger:
                     (target_node_run_id, item["name"], item["artifact_id"], now),
                 )
         return copied
+
+    # -- artifacts / garbage collection -----------------------------------
+
+    def live_cas_hashes(self) -> set[str]:
+        """Return SHA-256 digests referenced by node outputs stored in the CAS.
+
+        Only ``artifacts.storage == 'cas'`` rows reachable from ``node_outputs``
+        are included; reference artifacts live in the workspace and are never
+        garbage-collected from the CAS.
+        """
+
+        rows = self._fetchall(
+            """
+            SELECT DISTINCT a.sha256 AS sha256
+            FROM node_outputs AS no
+            JOIN artifacts AS a ON a.artifact_id = no.artifact_id
+            WHERE a.storage = 'cas'
+            ORDER BY a.sha256 ASC
+            """
+        )
+        return {str(row["sha256"]) for row in rows if row["sha256"]}
+
+    def list_artifacts(self) -> list[dict[str, Any]]:
+        """Return every artifact row ordered deterministically by id."""
+
+        rows = self._fetchall("SELECT * FROM artifacts ORDER BY artifact_id ASC")
+        return [_artifact_from_row(row) for row in rows]
+
+    def unreferenced_artifacts(self) -> list[dict[str, Any]]:
+        """Return artifact rows not referenced by any node output."""
+
+        rows = self._fetchall(_UNREFERENCED_ARTIFACTS_SQL)
+        return [_artifact_from_row(row) for row in rows]
+
+    def prune_unreferenced_artifacts(self, dry_run: bool = False) -> dict[str, Any]:
+        """Delete artifact rows with no referencing ``node_outputs`` row.
+
+        The deletion runs in one ``BEGIN IMMEDIATE`` transaction and targets
+        only rows with no ``node_outputs`` reference, so foreign keys and live
+        outputs are preserved. With ``dry_run=True`` nothing is modified and
+        the report shows what would be removed.
+        """
+
+        if dry_run:
+            items = self.unreferenced_artifacts()
+            return {
+                "dry_run": True,
+                "unreferenced": len(items),
+                "deleted": 0,
+                "bytes": sum(int(item["size"]) for item in items),
+                "artifact_ids": [int(item["artifact_id"]) for item in items],
+                "hashes": sorted({str(item["sha256"]) for item in items}),
+            }
+
+        with self._transaction() as conn:
+            rows = conn.execute(_UNREFERENCED_ARTIFACTS_SQL).fetchall()
+            items = [_artifact_from_row(row) for row in rows]
+            ids = [int(item["artifact_id"]) for item in items]
+            deleted = 0
+            if ids:
+                placeholders = ",".join("?" for _ in ids)
+                cursor = conn.execute(
+                    f"""
+                    DELETE FROM artifacts
+                    WHERE artifact_id IN ({placeholders})
+                      AND NOT EXISTS (
+                          SELECT 1 FROM node_outputs AS no
+                          WHERE no.artifact_id = artifacts.artifact_id
+                      )
+                    """,
+                    ids,
+                )
+                deleted = int(cursor.rowcount) if cursor.rowcount >= 0 else len(ids)
+        return {
+            "dry_run": False,
+            "unreferenced": len(items),
+            "deleted": deleted,
+            "bytes": sum(int(item["size"]) for item in items),
+            "artifact_ids": ids,
+            "hashes": sorted({str(item["sha256"]) for item in items}),
+        }
 
     def find_cached_node(
         self,

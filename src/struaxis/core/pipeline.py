@@ -11,7 +11,7 @@ from typing import Any
 
 from struaxis.core.errors import DagValidationError
 from struaxis.core.graph import Graph
-from struaxis.core.node import NodeSpec
+from struaxis.core.node import MapNodeSpec, NodeSpec
 from struaxis.core.types import TypeMarker
 
 
@@ -277,6 +277,43 @@ class Pipeline:
     def to_dict(self) -> dict[str, Any]:
         """Return a plain JSON-serializable declaration summary."""
 
+        node_summaries: list[dict[str, Any]] = []
+        for spec in self.nodes:
+            if not isinstance(spec, NodeSpec):
+                continue
+            summary: dict[str, Any] = {
+                "name": spec.name,
+                "version": spec.version,
+                "inputs": {
+                    str(name): _marker_value(marker) for name, marker in spec.inputs.items()
+                },
+                "outputs": {
+                    str(name): _marker_value(marker) for name, marker in spec.outputs.items()
+                },
+                "config_keys": list(spec.config_keys),
+                "executor": spec.executor,
+                "retries": spec.retry_policy.max_retries,
+                "retry_policy": {
+                    "max_retries": spec.retry_policy.max_retries,
+                    "backoff_base": spec.retry_policy.backoff_base,
+                    "backoff_max": spec.retry_policy.backoff_max,
+                    "jitter": spec.retry_policy.jitter,
+                },
+                "cache": bool(spec.cache),
+                "resources": list(spec.resources),
+                "source_fingerprint": spec.source_fingerprint,
+                "source_files": list(spec.source_files),
+                "config_files": list(spec.config_files),
+                "env_keys": list(spec.env_keys),
+                "timeout_seconds": spec.timeout_seconds,
+            }
+            if isinstance(spec, MapNodeSpec):
+                summary["map"] = {
+                    "max_concurrency": spec.max_concurrency,
+                    "items_input": spec.items_input,
+                    "results_output": spec.results_output,
+                }
+            node_summaries.append(summary)
         return {
             "name": self.name,
             "version": self.version,
@@ -288,30 +325,5 @@ class Pipeline:
                 str(key): (value if isinstance(value, str) else str(value))
                 for key, value in self.bindings.items()
             },
-            "nodes": [
-                {
-                    "name": spec.name,
-                    "version": spec.version,
-                    "inputs": {
-                        str(name): _marker_value(marker) for name, marker in spec.inputs.items()
-                    },
-                    "outputs": {
-                        str(name): _marker_value(marker) for name, marker in spec.outputs.items()
-                    },
-                    "config_keys": list(spec.config_keys),
-                    "executor": spec.executor,
-                    "retries": spec.retry_policy.max_retries,
-                    "retry_policy": {
-                        "max_retries": spec.retry_policy.max_retries,
-                        "backoff_base": spec.retry_policy.backoff_base,
-                        "backoff_max": spec.retry_policy.backoff_max,
-                        "jitter": spec.retry_policy.jitter,
-                    },
-                    "cache": bool(spec.cache),
-                    "resources": list(spec.resources),
-                    "source_fingerprint": spec.source_fingerprint,
-                }
-                for spec in self.nodes
-                if isinstance(spec, NodeSpec)
-            ],
+            "nodes": node_summaries,
         }

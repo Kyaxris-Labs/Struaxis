@@ -110,6 +110,12 @@ class OpenAIBatchProvider(BatchProvider):
         environ: Mapping[str, str] | None = None,
         sleep: Any = None,
         monotonic: Any = None,
+        ledger: Any = None,
+        run_id: str | None = None,
+        node_name: str | None = None,
+        input_cost_per_million: float | None = None,
+        output_cost_per_million: float | None = None,
+        budget: Any = None,
     ) -> None:
         super().__init__(
             api_key_env=api_key_env,
@@ -124,6 +130,12 @@ class OpenAIBatchProvider(BatchProvider):
             environ=environ,
             sleep=sleep,
             monotonic=monotonic,
+            ledger=ledger,
+            run_id=run_id,
+            node_name=node_name,
+            input_cost_per_million=input_cost_per_million,
+            output_cost_per_million=output_cost_per_million,
+            budget=budget,
         )
         if not isinstance(endpoint, str) or not endpoint.strip() or not endpoint.startswith("/"):
             raise BatchConfigError("endpoint must be a non-empty path starting with '/'")
@@ -213,6 +225,7 @@ class OpenAIBatchProvider(BatchProvider):
         requests: Iterable[BatchRequest],
         *,
         metadata: Mapping[str, str] | None = None,
+        estimated_cost_usd: float | None = None,
     ) -> BatchJob:
         items = self._validate_requests(requests)
         jsonl = self._encode_jsonl(items)
@@ -227,6 +240,17 @@ class OpenAIBatchProvider(BatchProvider):
             metadata_copy: dict[str, str] | None = dict(metadata)
         else:
             metadata_copy = None
+        batch_model: str | None = None
+        try:
+            first_line = json.loads(jsonl.split(b"\n", 1)[0])
+            first_body = first_line.get("body") if isinstance(first_line, Mapping) else None
+            if isinstance(first_body, Mapping) and isinstance(first_body.get("model"), str):
+                batch_model = first_body["model"]
+        except Exception:
+            batch_model = None
+        self._preflight_budget(
+            requests=len(items), estimated_cost_usd=estimated_cost_usd
+        )
 
         api_key = self._read_api_key()
         secrets = (api_key,)
@@ -264,10 +288,17 @@ class OpenAIBatchProvider(BatchProvider):
             context="batch create",
         )
         payload = self._json_object(create_response, context="batch create", secrets=secrets)
-        return self._parse_job(payload, secrets=secrets)
+        job = self._parse_job(payload, secrets=secrets)
+        self._note_submitted(
+            job,
+            custom_ids=[item.custom_id for item in items],
+            model=batch_model,
+            request_count=len(items),
+        )
+        return job
 
-    def get(self, batch_id: str) -> BatchJob:
-        batch_id = self._validate_batch_id(batch_id)
+    def get(self, batch_id: str | None = None) -> BatchJob:
+        batch_id = self._resolve_batch_id(batch_id)
         api_key = self._read_api_key()
         secrets = (api_key,)
         response = self._request(
@@ -278,10 +309,12 @@ class OpenAIBatchProvider(BatchProvider):
             context="batch retrieve",
         )
         payload = self._json_object(response, context="batch retrieve", secrets=secrets)
-        return self._parse_job(payload, secrets=secrets)
+        job = self._parse_job(payload, secrets=secrets)
+        self._note_job(job)
+        return job
 
-    def cancel(self, batch_id: str) -> BatchJob:
-        batch_id = self._validate_batch_id(batch_id)
+    def cancel(self, batch_id: str | None = None) -> BatchJob:
+        batch_id = self._resolve_batch_id(batch_id)
         api_key = self._read_api_key()
         secrets = (api_key,)
         response = self._request(
@@ -292,10 +325,12 @@ class OpenAIBatchProvider(BatchProvider):
             context="batch cancel",
         )
         payload = self._json_object(response, context="batch cancel", secrets=secrets)
-        return self._parse_job(payload, secrets=secrets)
+        job = self._parse_job(payload, secrets=secrets)
+        self._note_job(job)
+        return job
 
-    def results(self, batch_id: str) -> list[BatchResult]:
-        batch_id = self._validate_batch_id(batch_id)
+    def results(self, batch_id: str | None = None) -> list[BatchResult]:
+        batch_id = self._resolve_batch_id(batch_id)
         job = self.get(batch_id)
         self._require_completed(job)
 
@@ -319,6 +354,7 @@ class OpenAIBatchProvider(BatchProvider):
             rows = self._parse_jsonl(_response_text(response), context=label, secrets=secrets)
             for row in rows:
                 results.append(self._parse_result_line(row, secrets=secrets))
+        self._record_results_usage(job, results)
         return results
 
     def _parse_job(self, payload: Mapping[str, Any], *, secrets: Sequence[str]) -> BatchJob:

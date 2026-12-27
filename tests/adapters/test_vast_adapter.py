@@ -1187,6 +1187,46 @@ def test_guard_with_real_client_allowed_sends_one_start_put_and_no_stop():
     assert ledger.releases == []
 
 
+def test_guard_managed_start_stops_and_releases_lease_on_success_and_error(tmp_path):
+    from struaxis.ledger import Ledger
+
+    ledger = Ledger(tmp_path / "ledger.sqlite3")
+    try:
+        fake = FakeVastClient(credit=10.0)
+        guard = VastCreditGuard(fake, ledger=ledger)
+
+        with guard.managed_start(7, hourly_cost=1.0, ttl_seconds=60) as lease:
+            assert lease.lease_id == "vast:7"
+            assert fake.starts == [7]
+            assert fake.stops == []
+
+        assert fake.stops == [7]
+        row = ledger.get_lease("vast:7")
+        assert row["status"] == "released"
+        assert row["metadata"]["reason"] == "finished"
+        assert row["metadata"]["stopped"] is True
+
+        with (
+            pytest.raises(RuntimeError, match="boom"),
+            guard.managed_start(8, hourly_cost=1.0, ttl_seconds=60),
+        ):
+            raise RuntimeError("boom")
+
+        assert fake.starts == [7, 8]
+        assert fake.stops == [7, 8]
+        row = ledger.get_lease("vast:8")
+        assert row["status"] == "released"
+        assert row["metadata"]["reason"] == "error"
+
+        denied = VastCreditGuard(fake, BudgetPolicy(min_credit_usd=50.0), ledger=ledger)
+        with pytest.raises(VastCreditError), denied.managed_start(9, hourly_cost=1.0):
+            pass  # pragma: no cover - preflight must raise
+        assert fake.starts == [7, 8]
+        assert ledger.get_lease("vast:9") is None
+    finally:
+        ledger.close()
+
+
 def test_guard_error_hierarchy_and_public_exports():
     import struaxis.adapters.vast as vast_pkg
 

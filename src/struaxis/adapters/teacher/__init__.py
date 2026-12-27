@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from struaxis.adapters.teacher.anthropic import AnthropicTeacher
 from struaxis.adapters.teacher.budget import (
+    LedgerTeacherBudgetGuard,
+    PersistentTeacherBudgetGuard,
     TeacherBudgetDecision,
     TeacherBudgetError,
     TeacherBudgetGuard,
@@ -25,7 +27,9 @@ from struaxis.adapters.teacher.openai_compatible import (
 __all__ = [
     "AnthropicTeacher",
     "GeminiTeacher",
+    "LedgerTeacherBudgetGuard",
     "OpenAICompatibleTeacher",
+    "PersistentTeacherBudgetGuard",
     "TeacherBudgetDecision",
     "TeacherBudgetError",
     "TeacherBudgetGuard",

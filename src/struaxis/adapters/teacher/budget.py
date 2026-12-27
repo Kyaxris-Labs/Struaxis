@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -463,7 +463,240 @@ class TeacherBudgetGuard:
         )
 
 
+class PersistentTeacherBudgetGuard(TeacherBudgetGuard):
+    """Ledger-backed teacher budget guard that survives across runs/processes.
+
+    On construction, historical usage is loaded from ``ledger`` (via
+    ``list_usage`` when available, falling back to ``sum_usage``) and added to
+    any explicitly supplied initial counters. Optional ``run_id``, ``provider``
+    and ``model`` filters restrict which usage rows are loaded. Local response
+    cache rows (``cached=True``) are ignored because they do not consume
+    provider requests, tokens or spend.
+
+    After construction the guard behaves exactly like :class:`TeacherBudgetGuard`:
+    preflights and local ``record``/``record_response`` accounting stay
+    in-memory and thread-safe without contacting the ledger. When the same guard
+    is attached to a teacher client that also writes usage to the same ledger,
+    the guard's local counters track this process's requests once and the
+    teacher's ledger rows are not automatically re-imported, so usage is never
+    double-counted. Call :meth:`refresh_from_ledger` to explicitly replace the
+    counters with the current ledger totals (for example in a fresh process or
+    after other workers have persisted additional usage). Because refresh
+    replaces rather than adds, calling it after ledger-backed teacher requests
+    is idempotent and does not double-count; any local-only increments that were
+    never persisted to the ledger are discarded by a refresh.
+    """
+
+    def __init__(
+        self,
+        policy: TeacherBudgetPolicy,
+        *,
+        ledger: Any = None,
+        run_id: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        input_cost_per_million: float | None = None,
+        output_cost_per_million: float | None = None,
+        spend_usd: float = 0.0,
+        requests: int = 0,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        total_tokens: int | None = None,
+        initial_spend_usd: float | None = None,
+        initial_requests: int | None = None,
+        initial_input_tokens: int | None = None,
+        initial_output_tokens: int | None = None,
+        initial_total_tokens: int | None = None,
+    ) -> None:
+        if ledger is not None:
+            has_list = callable(getattr(ledger, "list_usage", None))
+            has_sum = callable(getattr(ledger, "sum_usage", None))
+            if not (has_list or has_sum):
+                raise TeacherConfigError(
+                    "ledger must provide list_usage() or sum_usage() or be None"
+                )
+        filters: dict[str, str | None] = {}
+        for name, value in (
+            ("run_id", run_id),
+            ("provider", provider),
+            ("model", model),
+        ):
+            if value is not None:
+                if not isinstance(value, str) or not value.strip():
+                    raise TeacherConfigError(f"{name} must be a non-empty string or None")
+                filters[name] = value.strip()
+            else:
+                filters[name] = None
+
+        # Validate policy, pricing and explicit counters first via the base class.
+        super().__init__(
+            policy,
+            input_cost_per_million=input_cost_per_million,
+            output_cost_per_million=output_cost_per_million,
+            spend_usd=spend_usd,
+            requests=requests,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            total_tokens=total_tokens,
+            initial_spend_usd=initial_spend_usd,
+            initial_requests=initial_requests,
+            initial_input_tokens=initial_input_tokens,
+            initial_output_tokens=initial_output_tokens,
+            initial_total_tokens=initial_total_tokens,
+        )
+        self.ledger = ledger
+        self.run_id = filters["run_id"]
+        self.provider = filters["provider"]
+        self.model = filters["model"]
+        if ledger is not None:
+            seed = self._ledger_totals()
+            with self._lock:
+                self._spend_usd += seed["spend_usd"]
+                self._requests += seed["requests"]
+                self._input_tokens += seed["input_tokens"]
+                self._output_tokens += seed["output_tokens"]
+                self._total_tokens += seed["total_tokens"]
+
+    def __repr__(self) -> str:
+        return (
+            f"{type(self).__name__}(policy={self.policy!r}, run_id={self.run_id!r}, "
+            f"provider={self.provider!r}, model={self.model!r})"
+        )
+
+    @staticmethod
+    def _ledger_totals_int(value: Any, field_name: str) -> int:
+        if not _valid_non_negative_int(value):
+            raise TeacherConfigError(
+                f"ledger usage {field_name} must be an integer >= 0"
+            )
+        return int(value)
+
+    @staticmethod
+    def _ledger_totals_number(value: Any, field_name: str) -> float:
+        if not _valid_non_negative_number(value):
+            raise TeacherConfigError(
+                f"ledger usage {field_name} must be a non-negative finite number"
+            )
+        return float(value)
+
+    def _read_usage_rows(self, list_usage: Any) -> Any:
+        try:
+            rows = list_usage() if self.run_id is None else list_usage(self.run_id)
+        except TypeError:
+            if self.run_id is None:
+                raise
+            rows = list_usage()
+        return rows
+
+    def _ledger_totals(self) -> dict[str, Any]:
+        ledger = self.ledger
+        list_usage = getattr(ledger, "list_usage", None)
+        if callable(list_usage):
+            rows = self._read_usage_rows(list_usage)
+            if (
+                isinstance(rows, (str, bytes, bytearray, Mapping))
+                or not isinstance(rows, Iterable)
+            ):
+                raise TeacherConfigError("ledger list_usage() must return an iterable of mappings")
+            spend_usd = 0.0
+            requests = 0
+            input_tokens = 0
+            output_tokens = 0
+            total_tokens = 0
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    raise TeacherConfigError("ledger usage rows must be mappings")
+                if self.run_id is not None and row.get("run_id") != self.run_id:
+                    continue
+                if self.provider is not None and row.get("provider") != self.provider:
+                    continue
+                if self.model is not None and row.get("model") != self.model:
+                    continue
+                # Local cache hits are recorded with cached=True and must not
+                # consume provider budget.
+                if bool(row.get("cached", False)):
+                    continue
+                prompt = self._ledger_totals_int(
+                    row.get("prompt_tokens", 0), "prompt_tokens"
+                )
+                completion = self._ledger_totals_int(
+                    row.get("completion_tokens", 0), "completion_tokens"
+                )
+                cost = self._ledger_totals_number(row.get("cost_usd", 0.0), "cost_usd")
+                requests += 1
+                input_tokens += prompt
+                output_tokens += completion
+                total_tokens += prompt + completion
+                spend_usd += cost
+            return {
+                "spend_usd": spend_usd,
+                "requests": requests,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "total_tokens": total_tokens,
+            }
+
+        sum_usage = getattr(ledger, "sum_usage", None)
+        if not callable(sum_usage):
+            raise TeacherConfigError("ledger must provide list_usage() or sum_usage()")
+        if self.provider is not None or self.model is not None:
+            raise TeacherConfigError(
+                "ledger with provider/model filters must provide list_usage()"
+            )
+        try:
+            summary = sum_usage() if self.run_id is None else sum_usage(self.run_id)
+        except TypeError:
+            if self.run_id is None:
+                raise
+            summary = sum_usage()
+        if not isinstance(summary, Mapping):
+            raise TeacherConfigError("ledger sum_usage() must return a mapping")
+        prompt = self._ledger_totals_int(summary.get("prompt_tokens", 0), "prompt_tokens")
+        completion = self._ledger_totals_int(
+            summary.get("completion_tokens", 0), "completion_tokens"
+        )
+        cost = self._ledger_totals_number(summary.get("cost_usd", 0.0), "cost_usd")
+        calls = self._ledger_totals_int(summary.get("calls", 0), "calls")
+        cache_hits = self._ledger_totals_int(summary.get("cache_hits", 0), "cache_hits")
+        total = summary.get("total_tokens", prompt + completion)
+        total_tokens = self._ledger_totals_int(total, "total_tokens")
+        return {
+            "spend_usd": cost,
+            "requests": max(0, calls - cache_hits),
+            "input_tokens": prompt,
+            "output_tokens": completion,
+            "total_tokens": total_tokens,
+        }
+
+    def refresh_from_ledger(self) -> dict[str, Any]:
+        """Replace counters with the current matching totals from the ledger.
+
+        Returns the refreshed snapshot. Raises ``TeacherConfigError`` on a
+        malformed ledger response and leaves counters unchanged on error.
+        """
+
+        totals = self._ledger_totals()
+        with self._lock:
+            self._spend_usd = totals["spend_usd"]
+            self._requests = totals["requests"]
+            self._input_tokens = totals["input_tokens"]
+            self._output_tokens = totals["output_tokens"]
+            self._total_tokens = totals["total_tokens"]
+            return {
+                "spend_usd": self._spend_usd,
+                "requests": self._requests,
+                "input_tokens": self._input_tokens,
+                "output_tokens": self._output_tokens,
+                "total_tokens": self._total_tokens,
+            }
+
+
+LedgerTeacherBudgetGuard = PersistentTeacherBudgetGuard
+
+
 __all__ = [
+    "LedgerTeacherBudgetGuard",
+    "PersistentTeacherBudgetGuard",
     "TeacherBudgetDecision",
     "TeacherBudgetError",
     "TeacherBudgetGuard",

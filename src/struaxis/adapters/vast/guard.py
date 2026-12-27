@@ -4,9 +4,17 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
+from struaxis.adapters.lifecycle import (
+    LeasePolicy,
+    LeaseRecord,
+    RemoteLeaseError,
+    RemoteLeaseManager,
+)
 from struaxis.core.errors import StruaxisError
 
 logger = logging.getLogger(__name__)
@@ -314,6 +322,78 @@ class VastCreditGuard:
         self._record_stopped(instance_id)
         logger.info("vast.stop_completed instance_id=%s", instance_id)
         return result
+
+    def lease_manager(
+        self,
+        *,
+        policy: LeasePolicy | None = None,
+        manager: RemoteLeaseManager | None = None,
+    ) -> RemoteLeaseManager:
+        """Return a lease manager wired to ``safe_stop`` for Vast.ai leases."""
+
+        if manager is not None:
+            return manager
+        if self.ledger is None:
+            raise RemoteLeaseError(
+                "managed lifecycle requires a ledger or an explicit RemoteLeaseManager"
+            )
+        return RemoteLeaseManager(
+            self.ledger,
+            {"vast": lambda instance_id: self.safe_stop(int(instance_id))},
+            policy=policy,
+        )
+
+    @contextmanager
+    def managed_start(
+        self,
+        instance_id: int,
+        *,
+        hourly_cost: float | None = None,
+        ttl_seconds: float | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        lease_id: str | None = None,
+        policy: LeasePolicy | None = None,
+        manager: RemoteLeaseManager | None = None,
+    ) -> Iterator[LeaseRecord]:
+        """Start an instance under a managed lease that always stops on exit.
+
+        Preflight runs before any mutation. On normal exit the instance is
+        stopped and the lease released with reason ``finished``; on exception
+        or cancellation it is stopped and released with reason ``error`` or
+        ``cancelled`` before the original exception is re-raised.
+        """
+
+        lease_manager = self.lease_manager(policy=policy, manager=manager)
+        decision = self.require_preflight(instance_id=instance_id, hourly_cost=hourly_cost)
+        if not lease_manager.has_stop_callback("vast"):
+            raise RemoteLeaseError(
+                "no stop callback registered for provider 'vast'; cannot manage instance"
+            )
+        effective_cost = (
+            decision.hourly_cost_usd if decision.hourly_cost_usd is not None else hourly_cost
+        )
+        self.client.start_instance(instance_id)
+        opened = False
+        try:
+            with lease_manager.managed_lease(
+                "vast",
+                str(instance_id),
+                hourly_cost=effective_cost,
+                ttl_seconds=ttl_seconds,
+                metadata=metadata,
+                lease_id=lease_id or f"vast:{instance_id}",
+            ) as lease:
+                opened = True
+                yield lease
+        except BaseException:
+            if not opened:
+                try:
+                    self.client.stop_instance(instance_id)
+                except Exception:
+                    logger.warning(
+                        "vast.start_cleanup_failed instance_id=%s", instance_id
+                    )
+            raise
 
 
 __all__ = [

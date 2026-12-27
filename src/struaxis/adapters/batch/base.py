@@ -4,9 +4,12 @@ The framework is synchronous, uses an injected or lazily created ``httpx.Client`
 and never stores provider credentials. API keys are read from the configured
 environment variable at request time and are redacted from errors, logs and reprs.
 
-No usage-ledger hook is provided: ``results()`` may be called repeatedly and
-providers report billing/usage differently, so recording usage/cost is left to
-the caller (for example by iterating over :class:`BatchResult` objects).
+Optional ledger and budget integration is available through ``ledger``,
+``run_id``, ``node_name``, per-million token pricing and ``budget`` constructor
+arguments. When configured, batch lifecycle events and aggregate usage are
+recorded idempotently; when omitted, providers keep their original network-only
+behavior. :meth:`BatchProvider.attach` resumes an existing batch ID without
+resubmitting.
 """
 
 from __future__ import annotations
@@ -20,7 +23,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 from struaxis.core.errors import AdapterUnavailableError, StruaxisError
 from struaxis.redaction import redact_text
@@ -539,6 +542,12 @@ class BatchProvider(ABC):
         environ: Mapping[str, str] | None = None,
         sleep: Callable[[float], Any] | None = None,
         monotonic: Callable[[], float] | None = None,
+        ledger: Any = None,
+        run_id: str | None = None,
+        node_name: str | None = None,
+        input_cost_per_million: float | None = None,
+        output_cost_per_million: float | None = None,
+        budget: Any = None,
     ) -> None:
         if not isinstance(api_key_env, str) or not api_key_env.strip():
             raise BatchConfigError("api_key_env must be a non-empty string")
@@ -570,6 +579,33 @@ class BatchProvider(ABC):
             raise BatchConfigError("sleep must be callable")
         if monotonic is not None and not callable(monotonic):
             raise BatchConfigError("monotonic must be callable")
+        if run_id is not None and (not isinstance(run_id, str) or not run_id.strip()):
+            raise BatchConfigError("run_id must be a non-empty string or None")
+        if node_name is not None and (not isinstance(node_name, str) or not node_name.strip()):
+            raise BatchConfigError("node_name must be a non-empty string or None")
+        if input_cost_per_million is not None and not _non_negative_number(
+            input_cost_per_million
+        ):
+            raise BatchConfigError(
+                "input_cost_per_million must be a non-negative finite number or None"
+            )
+        if output_cost_per_million is not None and not _non_negative_number(
+            output_cost_per_million
+        ):
+            raise BatchConfigError(
+                "output_cost_per_million must be a non-negative finite number or None"
+            )
+        if budget is not None:
+            has_preflight = callable(getattr(budget, "require_preflight", None)) or callable(
+                getattr(budget, "preflight", None)
+            )
+            has_record = callable(getattr(budget, "record_response", None)) or callable(
+                getattr(budget, "record", None)
+            )
+            if not (has_preflight and has_record):
+                raise BatchConfigError(
+                    "budget must expose require_preflight() and record_response() or record()"
+                )
 
         self.api_key_env = api_key_env.strip()
         self.base_url = cleaned_base_url
@@ -584,6 +620,20 @@ class BatchProvider(ABC):
         self._environ: Mapping[str, str] | None = environ
         self._sleep = sleep
         self._monotonic = monotonic
+        self.ledger = ledger
+        self.run_id = run_id.strip() if isinstance(run_id, str) else None
+        self.node_name = node_name.strip() if isinstance(node_name, str) else None
+        self.input_cost_per_million = (
+            float(input_cost_per_million) if input_cost_per_million is not None else None
+        )
+        self.output_cost_per_million = (
+            float(output_cost_per_million) if output_cost_per_million is not None else None
+        )
+        self.budget = budget
+        self._attached_batch_id: str | None = None
+        self._batch_models: dict[str, str] = {}
+        self._accounted_batches: set[str] = set()
+        self._terminal_events_recorded: set[str] = set()
 
     def __repr__(self) -> str:
         return (
@@ -820,6 +870,388 @@ class BatchProvider(ABC):
             rows.append(dict(parsed))
         return rows
 
+    # -- accounting, ledger and resumable batches --------------------------
+
+    @property
+    def attached_batch_id(self) -> str | None:
+        """The most recently submitted or attached batch ID, if any."""
+
+        return self._attached_batch_id
+
+    @property
+    def batch_id(self) -> str | None:
+        """Alias for :attr:`attached_batch_id`."""
+
+        return self._attached_batch_id
+
+    def _resolve_batch_id(self, batch_id: str | None) -> str:
+        if batch_id is None:
+            batch_id = self._attached_batch_id
+        return self._validate_batch_id(batch_id)
+
+    def attach(self, batch_id: str) -> BatchJob:
+        """Attach to an existing batch ID without resubmitting and fetch its state.
+
+        After a successful attach, ``get()``, ``wait()``, ``results()`` and
+        ``cancel()`` may be called without a ``batch_id`` argument.
+        """
+
+        batch_id = self._validate_batch_id(batch_id)
+        job = self.get(batch_id)
+        self._attached_batch_id = job.batch_id
+        if not (
+            self.ledger is not None
+            and self.run_id is not None
+            and self._ledger_event_exists(
+                "batch_attached", batch_id=job.batch_id, provider=self.provider_name
+            )
+        ):
+            self._record_event(
+                "batch_attached",
+                {
+                    "batch_id": job.batch_id,
+                    "provider": self.provider_name,
+                    "model": self._model_for_batch(job),
+                    "status": job.status,
+                    "raw_status": job.raw_status,
+                    "request_counts": dict(job.request_counts),
+                },
+            )
+        return job
+
+    def resume(self, batch_id: str) -> BatchJob:
+        """Alias for :meth:`attach`."""
+
+        return self.attach(batch_id)
+
+    def compute_cost(self, prompt_tokens: int, completion_tokens: int) -> float:
+        """Return estimated USD cost from configured per-million token pricing."""
+
+        if self.input_cost_per_million is None or self.output_cost_per_million is None:
+            return 0.0
+        return (
+            int(prompt_tokens) * self.input_cost_per_million
+            + int(completion_tokens) * self.output_cost_per_million
+        ) / 1_000_000
+
+    def _model_for_batch(self, job: BatchJob) -> str:
+        known = self._batch_models.get(job.batch_id)
+        if isinstance(known, str) and known:
+            return known
+        configured = getattr(self, "model", None)
+        if isinstance(configured, str) and configured.strip():
+            return configured.strip()
+        raw = job.raw if isinstance(job.raw, Mapping) else {}
+        for key in ("model", "model_name"):
+            value = raw.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return "unknown"
+
+    def _record_event(
+        self, event_type: str, data: Mapping[str, Any], *, message: str | None = None
+    ) -> None:
+        if self.ledger is None or self.run_id is None:
+            return
+        record_event = getattr(self.ledger, "record_event", None)
+        if not callable(record_event):
+            return
+        try:
+            record_event(
+                self.run_id,
+                event_type,
+                node_name=self.node_name,
+                message=message,
+                data=dict(data),
+            )
+        except TypeError:
+            record_event(self.run_id, event_type, data=dict(data))
+
+    def _ledger_events(self) -> list[dict[str, Any]]:
+        if self.ledger is None or self.run_id is None:
+            return []
+        list_events = getattr(self.ledger, "list_events", None)
+        if not callable(list_events):
+            return []
+        try:
+            raw_events = list_events(self.run_id, limit=None)
+        except TypeError:
+            raw_events = list_events(self.run_id)
+        if not isinstance(raw_events, Sequence):
+            return []
+        events: list[dict[str, Any]] = []
+        for event in raw_events:
+            if isinstance(event, Mapping):
+                events.append(dict(event))
+        return events
+
+    def _ledger_event_exists(
+        self, event_type: str, *, batch_id: str, provider: str | None = None
+    ) -> bool:
+        for event in self._ledger_events():
+            if event.get("event_type") != event_type:
+                continue
+            data = event.get("data")
+            if not isinstance(data, Mapping):
+                continue
+            if str(data.get("batch_id", "")) != batch_id:
+                continue
+            if provider is not None and data.get("provider") not in (None, provider):
+                continue
+            return True
+        return False
+
+    def _note_submitted(
+        self,
+        job: BatchJob,
+        *,
+        custom_ids: Sequence[str],
+        model: str | None = None,
+        request_count: int | None = None,
+    ) -> None:
+        self._attached_batch_id = job.batch_id
+        if isinstance(model, str) and model.strip():
+            self._batch_models[job.batch_id] = model.strip()
+        count = len(custom_ids) if request_count is None else request_count
+        if (
+            self.ledger is not None
+            and self.run_id is not None
+            and not self._ledger_event_exists(
+                "batch_submitted", batch_id=job.batch_id, provider=self.provider_name
+            )
+        ):
+            self._record_event(
+                "batch_submitted",
+                {
+                    "batch_id": job.batch_id,
+                    "provider": self.provider_name,
+                    "model": self._model_for_batch(job),
+                    "request_count": count,
+                    "custom_ids": list(custom_ids),
+                    "status": job.status,
+                    "raw_status": job.raw_status,
+                    "request_counts": dict(job.request_counts),
+                },
+            )
+        self._note_job(job)
+
+    def _note_job(self, job: BatchJob) -> None:
+        """Record a terminal batch event once when a batch reaches a terminal state."""
+
+        if job.status not in TERMINAL_STATUSES:
+            return
+        event_type = f"batch_{job.status}"
+        key = f"{event_type}:{job.batch_id}"
+        if key in self._terminal_events_recorded:
+            return
+        if (
+            self.ledger is not None
+            and self.run_id is not None
+            and self._ledger_event_exists(
+                event_type, batch_id=job.batch_id, provider=self.provider_name
+            )
+        ):
+            self._terminal_events_recorded.add(key)
+            return
+        data: dict[str, Any] = {
+            "batch_id": job.batch_id,
+            "provider": self.provider_name,
+            "model": self._model_for_batch(job),
+            "status": job.status,
+            "raw_status": job.raw_status,
+            "request_counts": dict(job.request_counts),
+            "output_file_id": job.output_file_id,
+            "error_file_id": job.error_file_id,
+        }
+        if job.error:
+            data["error"] = job.error
+        self._record_event(event_type, data)
+        self._terminal_events_recorded.add(key)
+
+    def _preflight_budget(
+        self,
+        *,
+        requests: int,
+        estimated_cost_usd: float | None = None,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+    ) -> None:
+        if self.budget is None:
+            return
+        if estimated_cost_usd is not None:
+            if not _non_negative_number(estimated_cost_usd):
+                raise BatchValidationError(
+                    "estimated_cost_usd must be a non-negative finite number or None"
+                )
+            estimated: float | None = float(estimated_cost_usd)
+        else:
+            estimated = None
+        require_preflight = getattr(self.budget, "require_preflight", None)
+        if not callable(require_preflight):
+            require_preflight = getattr(self.budget, "preflight", None)
+        if not callable(require_preflight):
+            raise BatchConfigError("budget must expose a callable require_preflight() method")
+        try:
+            decision = require_preflight(
+                estimated_cost_usd=estimated,
+                requests=requests,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+            )
+        except TypeError:
+            try:
+                decision = require_preflight(requests=requests)
+            except TypeError:
+                decision = require_preflight()
+        if getattr(decision, "allowed", True) is False:
+            reasons = getattr(decision, "reasons", ())
+            if isinstance(reasons, Sequence) and not isinstance(reasons, str):
+                detail = "; ".join(str(reason) for reason in reasons)
+            else:
+                detail = str(reasons)
+            raise BatchError(
+                f"{self.provider_name} batch budget preflight denied the request: "
+                f"{detail or 'denied'}"
+            )
+
+    @staticmethod
+    def _budget_pricing_cost(budget: Any, prompt_tokens: int, completion_tokens: int) -> float:
+        input_price = getattr(budget, "input_cost_per_million", None)
+        output_price = getattr(budget, "output_cost_per_million", None)
+        if _non_negative_number(input_price) and _non_negative_number(output_price):
+            input_value = cast(float, input_price)
+            output_value = cast(float, output_price)
+            return (
+                prompt_tokens * float(input_value) + completion_tokens * float(output_value)
+            ) / 1_000_000
+        return 0.0
+
+    def _record_budget_usage(
+        self,
+        *,
+        requests: int,
+        prompt_tokens: int,
+        completion_tokens: int,
+        provider_cost_usd: float | None,
+    ) -> None:
+        if self.budget is None:
+            return
+        record = getattr(self.budget, "record", None)
+        record_response = getattr(self.budget, "record_response", None)
+        cost = (
+            provider_cost_usd
+            if provider_cost_usd is not None
+            else self._budget_pricing_cost(self.budget, prompt_tokens, completion_tokens)
+        )
+        if callable(record):
+            try:
+                record(
+                    requests=requests,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    cost_usd=cost,
+                )
+                return
+            except TypeError:
+                if not callable(record_response):
+                    raise
+        if callable(record_response):
+            usage: dict[str, Any] = {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+            }
+            if provider_cost_usd is not None:
+                usage["cost_usd"] = provider_cost_usd
+            elif cost:
+                usage["cost_usd"] = cost
+            try:
+                record_response(usage)
+            except TypeError:
+                record_response(
+                    usage={
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                    },
+                    cost_usd=provider_cost_usd if provider_cost_usd is not None else cost,
+                )
+
+    def _record_results_usage(self, job: BatchJob, results: Sequence[BatchResult]) -> None:
+        """Aggregate completed-batch usage once per batch into ledger and/or budget."""
+
+        batch_key = job.batch_id
+        if batch_key in self._accounted_batches:
+            return
+        if job.status != "completed":
+            return
+        if (
+            self.ledger is not None
+            and self.run_id is not None
+            and self._ledger_event_exists(
+                "batch_usage_recorded", batch_id=batch_key, provider=self.provider_name
+            )
+        ):
+            self._accounted_batches.add(batch_key)
+            return
+        prompt_tokens = 0
+        completion_tokens = 0
+        for result in results:
+            usage = result.usage if isinstance(result.usage, Mapping) else {}
+            prompt_tokens += _non_negative_int(usage.get("prompt_tokens"))
+            completion_tokens += _non_negative_int(usage.get("completion_tokens"))
+        request_count = len(results)
+        provider_priced = (
+            self.input_cost_per_million is not None
+            and self.output_cost_per_million is not None
+        )
+        provider_cost: float | None = (
+            self.compute_cost(prompt_tokens, completion_tokens) if provider_priced else None
+        )
+        model = self._model_for_batch(job)
+        if self.ledger is not None and self.run_id is not None:
+            record_usage = getattr(self.ledger, "record_usage", None)
+            usage_id: Any = None
+            if callable(record_usage):
+                usage_id = record_usage(
+                    self.run_id,
+                    provider=self.provider_name,
+                    model=model,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    cost_usd=provider_cost if provider_cost is not None else 0.0,
+                    node_name=self.node_name,
+                    cached=False,
+                    metadata={
+                        "batch_id": job.batch_id,
+                        "request_count": request_count,
+                        "result_count": len(results),
+                        "failed_results": sum(1 for r in results if r.error is not None),
+                        "pricing_configured": provider_priced,
+                    },
+                )
+            self._record_event(
+                "batch_usage_recorded",
+                {
+                    "batch_id": job.batch_id,
+                    "provider": self.provider_name,
+                    "model": model,
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                    "cost_usd": provider_cost if provider_cost is not None else 0.0,
+                    "request_count": request_count,
+                    "usage_id": usage_id,
+                    "cached": False,
+                },
+            )
+        if self.budget is not None:
+            self._record_budget_usage(
+                requests=request_count,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                provider_cost_usd=provider_cost,
+            )
+        self._accounted_batches.add(batch_key)
+
     # -- validation helpers -------------------------------------------------
 
     @staticmethod
@@ -898,20 +1330,20 @@ class BatchProvider(ABC):
         """Submit requests and return the created batch job."""
 
     @abstractmethod
-    def get(self, batch_id: str) -> BatchJob:
-        """Fetch the current batch job status."""
+    def get(self, batch_id: str | None = None) -> BatchJob:
+        """Fetch the current batch job status (uses attached ID when omitted)."""
 
     @abstractmethod
-    def results(self, batch_id: str) -> list[BatchResult]:
+    def results(self, batch_id: str | None = None) -> list[BatchResult]:
         """Return normalized results for a completed batch."""
 
     @abstractmethod
-    def cancel(self, batch_id: str) -> BatchJob:
+    def cancel(self, batch_id: str | None = None) -> BatchJob:
         """Request cancellation and return the resulting batch job."""
 
     def wait(
         self,
-        batch_id: str,
+        batch_id: str | None = None,
         *,
         timeout: float = 300.0,
         poll_interval: float = 5.0,
@@ -926,7 +1358,7 @@ class BatchProvider(ABC):
         Exceeding ``timeout`` raises :class:`BatchTimeoutError`.
         """
 
-        batch_id = self._validate_batch_id(batch_id)
+        batch_id = self._resolve_batch_id(batch_id)
         if not _positive_number(timeout):
             raise BatchValidationError("timeout must be a positive finite number")
         if not _positive_number(poll_interval):
@@ -948,8 +1380,10 @@ class BatchProvider(ABC):
         while True:
             job = self.get(batch_id)
             if job.status == "completed":
+                self._note_job(job)
                 return job
             if job.status in FAILED_TERMINAL_STATUSES:
+                self._note_job(job)
                 reason = f": {job.error}" if job.error else ""
                 raise BatchAPIError(
                     f"Batch {job.batch_id!r} from {self.provider_name} ended with status "
