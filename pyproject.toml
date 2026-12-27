@@ -66,6 +66,10 @@ strict = false
 warn_unused_ignores = true
 packages = ["struaxis"]
 
+[[tool.mypy.overrides]]
+module = ["kubernetes", "kubernetes.*"]
+ignore_missing_imports = true
+
 [tool.coverage.run]
 source = ["struaxis"]
 branch = true

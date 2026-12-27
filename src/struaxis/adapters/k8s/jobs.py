@@ -94,7 +94,7 @@ def _load_kubernetes() -> Any:
     """
 
     try:
-        import kubernetes  # type: ignore[import-not-found]
+        import kubernetes
         from kubernetes import client as k8s_client
         from kubernetes import config as k8s_config
     except ImportError as exc:
