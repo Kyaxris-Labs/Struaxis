@@ -1,10 +1,10 @@
 # Contributing to Struaxis
 
-Thanks for your interest in Struaxis. The project is a v0.1.0 alpha; the implementation, tests and [`docs/design.md`](docs/design.md) describe current behavior. For substantial changes or anything that touches public APIs, config or CLI behavior, open an issue or discussion first so the approach can be agreed before you write code.
+Thanks for your interest in Struaxis. The project is at v1.0.0; the implementation, tests and [`docs/design.md`](docs/design.md) describe current behavior. For substantial changes or anything that touches public APIs, config or CLI behavior, open an issue or discussion first so the approach can be agreed before you write code.
 
 ## Ground rules
 
-- **Stdlib-only core.** Core and first-party imports must work without any third-party package. Optional dependencies belong behind lazy imports in adapters and declared extras (`http`, `all`); `httpx` is limited to the HTTP adapters.
+- **Stdlib-only core.** Core and first-party imports must work without any third-party package. Optional dependencies belong behind lazy imports in adapters and declared extras (`http`, `hf`, `k8s`, `otel`, `all`); `httpx` is limited to the HTTP adapters.
 - **Model-agnostic runtime.** No vendor or model identifiers in `src/struaxis/core/` or `src/struaxis/ai/`. Model names, endpoints, paths and commands come from consuming projects via config.
 - **TDD is required.** Write a failing test that captures the bug or feature first, then the smallest implementation that makes it pass, then refactor. Bug fixes need a regression test.
 - **No secrets or private data.** Never commit `.env` files, keys, tokens, private keys, real credentials or private datasets. Tests and fixtures use synthetic data and env var names only.
@@ -27,8 +27,10 @@ source .venv/bin/activate
 python -m pip install -e ".[all,dev]"
 ```
 
-- `[all]` adds the optional runtime extras (currently `httpx` for the teacher and Vast.ai adapters).
-- `[dev]` adds pytest, pytest-cov, ruff and mypy; it intentionally does **not** include `httpx`, so you can test the core in isolation.
+- `[http]` adds `httpx` for the HTTP adapters (teacher, Vast.ai, Runpod, provider batches, S3-compatible object store, webhooks).
+- `[hf]` adds `huggingface_hub`; `[k8s]` adds the Kubernetes client; `[otel]` adds `opentelemetry-api`.
+- `[all]` installs all optional runtime dependencies (`httpx`, `huggingface_hub`, `kubernetes`, `opentelemetry-api`).
+- `[dev]` adds pytest, pytest-cov, ruff and mypy; it intentionally does **not** include runtime extras, so you can test the core in isolation.
 - To check the zero-dependency core path: `python -m pip install -e ".[dev]"` in a clean environment.
 
 ## Tests, lint and types
@@ -49,7 +51,7 @@ CI runs four checks on every push and pull request, plus CodeQL:
 
 Test expectations:
 
-- **Offline and deterministic.** No live calls to OpenAI-compatible endpoints, Vast.ai, SSH hosts or other networks. No real credentials. Use fake clients/transports, temporary directories and synthetic fixtures.
+- **Offline and deterministic.** No live calls to teacher or batch endpoints, Vast.ai, Runpod, Kubernetes clusters, Hugging Face Hub, S3-compatible stores, webhook receivers, SSH hosts or other networks. No real credentials. Use fake clients/transports, temporary directories and synthetic fixtures.
 - **Fast enough for the matrix.** Keep sleeps tiny and avoid timing assumptions that flake on loaded Windows or Ubuntu runners.
 - **Cover failure semantics.** Cache hits/misses, resume after interruption, cache-key changes, redaction, missing optional dependencies (`AdapterUnavailableError`), retries only for `RetryableError`, cancellation, and budget/credit guardrail denials deserve explicit tests.
 
@@ -62,11 +64,14 @@ Test expectations:
 | Ledger | `src/struaxis/ledger/` | SQLite schema, migrations, run/attempt/artifact/usage/lease records |
 | Runtime | `src/struaxis/runtime/` | Scheduler, cache/resume engine, subprocess worker protocol |
 | Executors | `src/struaxis/adapters/executors/` | Local, subprocess, thread/async pools, SSH remote jobs |
-| Teacher adapter | `src/struaxis/adapters/teacher/` | OpenAI-compatible async batch client, cache, retries, usage/cost |
-| Vast.ai adapter | `src/struaxis/adapters/vast/` | Instance lifecycle, credit/balance query, budget/runtime guardrails |
-| Gates | `src/struaxis/adapters/gates/` | Schema subset, frozen-hash locks, license/provenance registry, overlap |
+| Teacher adapter | `src/struaxis/adapters/teacher/` | OpenAI-compatible/Anthropic/Gemini async clients, budget guard, cache, retries, usage/cost |
+| Provider batch APIs | `src/struaxis/adapters/batch/` | OpenAI/Anthropic/Gemini batch submission, polling, results, cancellation |
+| Compute adapters | `src/struaxis/adapters/vast/`, `runpod/`, `k8s/` | Instance/Pod lifecycle, credit/balance guardrails, Kubernetes batch Jobs |
+| Storage and secrets | `src/struaxis/adapters/object_store/`, `secrets/` | S3-compatible object store with SigV4; env/file/command/chained secret backends |
+| Integrations | `src/struaxis/adapters/huggingface/`, `notify/`, `observability/` | Hub downloads/explicit uploads, webhooks, JSONL/OTel telemetry |
+| Gates | `src/struaxis/adapters/gates/` | Schema subset, frozen-hash locks, license/provenance registry, overlap, PII, dedup |
 | AI presets | `src/struaxis/ai/` | Generic, vendor-neutral presets; no model identities |
-| CLI | `src/struaxis/cli/` | `plan`, `run`, `status`, `resume`, `logs`, `clean`, `graph`, `doctor`, `instances` |
+| CLI | `src/struaxis/cli/` | `plan`, `run`, `status`, `resume`, `logs`, `clean`, `graph`, `doctor`, `instances`, `runpod` |
 | Docs and examples | `docs/`, `examples/` | Design, quickstart, adapter guide, runnable examples |
 
 Scope guidance:

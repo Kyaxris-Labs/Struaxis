@@ -10,7 +10,7 @@ body:
 
         For security vulnerabilities, report privately through [GitHub Security Advisories](https://github.com/Kyaxris-Labs/Struaxis/security/advisories/new) instead of opening a public issue.
 
-        Struaxis is v0.1 alpha and APIs are being finalized. Please include the version or commit SHA you tested.
+        Struaxis is at v1.0.0. Please include the version or commit SHA you tested.
   - type: textarea
     id: what_happened
     attributes:
@@ -46,7 +46,13 @@ body:
         - Ledger
         - Executors (local, subprocess, pools, SSH)
         - Teacher adapter
+        - Provider batch APIs
         - Vast.ai adapter
+        - Runpod adapter
+        - Kubernetes backend
+        - Object storage / secrets
+        - Hugging Face Hub
+        - Webhooks / observability
         - Gates
         - AI presets
         - CLI
@@ -58,7 +64,7 @@ body:
     attributes:
       label: Struaxis version or commit
       description: Output of `python -c "import struaxis; print(struaxis.__version__)"` or the commit SHA.
-      placeholder: "0.1.0"
+      placeholder: "1.0.0"
     validations:
       required: true
   - type: input

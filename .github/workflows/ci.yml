@@ -107,4 +107,4 @@ jobs:
       - name: Install core with dev extras only (no httpx)
         run: python -m pip install -e ".[dev]"
       - name: Run dependency-free core tests
-        run: python -m pytest tests/test_contracts.py tests/test_core_dag.py tests/test_artifacts.py tests/test_ledger.py tests/test_gates.py tests/test_config.py tests/test_runtime.py tests/test_cli.py tests/test_ai_presets.py
+        run: python -m pytest tests/core/test_contracts.py tests/core/test_core_dag.py tests/runtime/test_artifacts.py tests/runtime/test_ledger.py tests/adapters/test_gates.py tests/core/test_config.py tests/runtime/test_runtime.py tests/cli/test_cli.py tests/ai/test_ai_presets.py

@@ -8,11 +8,14 @@ Requirements: Python 3.11+ and `pip`.
 
 ```bash
 pip install struaxis              # stdlib-only core + CLI
-pip install "struaxis[http]"      # adds httpx for OpenAI-compatible teacher + Vast.ai adapters
-pip install "struaxis[all]"       # all runtime extras (currently [http])
+pip install "struaxis[http]"      # adds httpx for teacher, Vast.ai, Runpod, object store, batch APIs and webhooks
+pip install "struaxis[hf]"        # adds huggingface_hub for the Hugging Face Hub adapter
+pip install "struaxis[k8s]"       # adds kubernetes for the Kubernetes Job backend
+pip install "struaxis[otel]"      # adds opentelemetry-api for the OpenTelemetry observer
+pip install "struaxis[all]"       # all runtime extras
 ```
 
-Until the first PyPI release is published, install from the checkout:
+Or install from a checkout:
 
 ```bash
 git clone https://github.com/Kyaxris-Labs/Struaxis.git
@@ -73,7 +76,7 @@ workspace = "."
 home = ".struaxis"
 max_parallel = 1
 fail_fast = true
-secrets_env = ["OPENAI_API_KEY", "VAST_API_KEY"]
+secrets_env = ["OPENAI_API_KEY", "VAST_API_KEY", "RUNPOD_API_KEY"]
 ```
 
 The `[pipeline].factory` points at a `module:callable`. Struaxis imports it from the workspace or config directory and calls it with the `[pipeline.config]` table. The returned `Pipeline` may also contain its own config; CLI `[pipeline.config]` values are passed through the factory.
@@ -139,9 +142,15 @@ with Engine(home=".struaxis", workspace=".") as engine:
 ## 5. Secrets
 
 ```bash
-export OPENAI_API_KEY="..."   # teacher adapter default api_key_env
-export VAST_API_KEY="..."     # Vast.ai adapter
+export OPENAI_API_KEY="..."    # OpenAI-compatible teacher/batch default api_key_env
+export ANTHROPIC_API_KEY="..." # Anthropic teacher/batch default api_key_env
+export GEMINI_API_KEY="..."    # Gemini teacher/batch default api_key_env
+export VAST_API_KEY="..."      # Vast.ai adapter
+export RUNPOD_API_KEY="..."    # Runpod adapter
+export HF_TOKEN="..."          # Hugging Face Hub adapter (optional for reads, required for uploads)
 ```
+
+For other services, the stdlib secret backends (`EnvSecrets`, `FileSecrets`, `CommandSecrets`, `ChainedSecrets`) provide a uniform lookup API; see [`adapters.md`](adapters.md).
 
 - Never store secret values in TOML, Python config, CLI arguments, issues or logs. Config stores the env var *name* only.
 - `[run].secrets_env` lists environment variable names whose values are redacted from Engine logs, errors and ledger metadata in addition to pattern-based redaction (`Bearer`, URL credentials, `token=...`, secret-named keys).
@@ -149,7 +158,7 @@ export VAST_API_KEY="..."     # Vast.ai adapter
 
 ## 6. Optional extras and adapters
 
-`pip install struaxis` includes core, artifacts, ledger, runtime, executors, gates, AI presets and CLI. Teacher and Vast.ai adapters need `pip install "struaxis[http]"`; without `httpx`, importing Struaxis still works and using those adapters raises `AdapterUnavailableError` with the install hint. See [`adapters.md`](adapters.md).
+`pip install struaxis` includes core, artifacts, ledger, runtime, executors, gates (including PII/dedup), secret backends, AI presets, JSONL/memory observability and CLI. HTTP-backed adapters (teacher, Vast.ai, Runpod, S3-compatible object store, provider batch APIs, webhook notifier) need `pip install "struaxis[http]"`; Hugging Face needs `[hf]`, Kubernetes needs `[k8s]` and OpenTelemetry needs `[otel]`. Without an extra, importing Struaxis still works and using the affected adapter raises `AdapterUnavailableError` with the exact install hint. See [`adapters.md`](adapters.md).
 
 ## 7. Development and tests
 
@@ -161,12 +170,12 @@ ruff check .
 mypy src/struaxis
 ```
 
-The stdlib-only core is also tested without the HTTP extra in CI (`core-minimal` installs `.[dev]` and runs contract, DAG, artifacts, ledger, gates, config, runtime, CLI and AI-preset tests; teacher/Vast HTTP tests are skipped). CI runs the full matrix on Ubuntu and Windows for Python 3.11–3.13, builds sdist/wheel with `twine check`, and runs CodeQL. See [`../CONTRIBUTING.md`](../CONTRIBUTING.md) for TDD, offline-test, provenance and secret-handling expectations.
+The stdlib-only core is also tested without optional runtime extras in CI (`core-minimal` installs `.[dev]` and runs the core, runtime, gates, config, CLI and AI-preset tests; optional-dependency adapter tests are skipped). CI runs the full matrix on Ubuntu and Windows for Python 3.11–3.13, builds sdist/wheel with `twine check`, and runs CodeQL. See [`../CONTRIBUTING.md`](../CONTRIBUTING.md) for TDD, offline-test, provenance and secret-handling expectations. Tests are organized under `tests/{core,runtime,adapters,ai,cli}`; see [`../tests/README.md`](../tests/README.md).
 
 ## 8. Troubleshooting
 
-- **`AdapterUnavailableError`** — install the extra in the same environment: `pip install "struaxis[http]"`.
+- **`AdapterUnavailableError`** — install the extra named in the error message in the same environment (for example `pip install "struaxis[http]"`, `struaxis[hf]`, `struaxis[k8s]` or `struaxis[otel]`).
 - **`ConfigError` / factory load error** — `[pipeline].factory` must be `module:callable` importable from the workspace or config directory, and must return a `Pipeline`.
 - **A node is not cached** — check source/version drift, `config_keys`, resolved input hash, output integrity, reference files still at their workspace path, and whether cache was forced off.
 - **`node_drift` on resume** — the current pipeline produced a different cache key for a previously succeeded node; the node and its dependents are rerun deliberately.
-- **A Vast.ai start is denied** — preflight credit/hourly/estimated-cost checks blocked it. Adjust policy deliberately; never bypass by hardcoding credentials.
+- **A Vast.ai or Runpod start is denied** — preflight credit/balance/hourly/estimated-cost checks blocked it. Adjust policy deliberately; never bypass by hardcoding credentials.

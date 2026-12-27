@@ -23,7 +23,7 @@ from struaxis.redaction import REDACTED, redact_text, redact_value
 
 
 def test_public_package_metadata():
-    assert struaxis.__version__ == "0.1.0"
+    assert struaxis.__version__ == "1.0.0"
     assert struaxis.File is File
     assert struaxis.JSON is JSON
 

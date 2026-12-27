@@ -36,7 +36,7 @@
 
 ## Breaking changes and migration
 
-<!-- Note any API, config or CLI changes. v0.1 APIs are still being finalized. -->
+<!-- Note any API, config, extra or CLI changes. -->
 
 ## Related issues
 

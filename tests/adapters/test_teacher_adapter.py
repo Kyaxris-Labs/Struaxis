@@ -222,7 +222,7 @@ def test_public_exports_and_exception_hierarchy():
 
 
 def test_teacher_package_import_is_lazy_without_httpx():
-    repo_root = Path(__file__).resolve().parents[1]
+    repo_root = Path(__file__).resolve().parents[2]
     src = repo_root / "src"
     code = "\n".join(
         [

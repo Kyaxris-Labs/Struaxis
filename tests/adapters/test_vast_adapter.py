@@ -707,7 +707,7 @@ def test_owned_client_context_manager_closes_but_injected_client_is_not_closed(
 
 
 def test_adapter_import_does_not_import_httpx_eagerly():
-    repo_root = Path(__file__).resolve().parents[1]
+    repo_root = Path(__file__).resolve().parents[2]
     env = os.environ.copy()
     env["PYTHONPATH"] = str(repo_root / "src") + os.pathsep + env.get("PYTHONPATH", "")
     env.pop("VAST_API_KEY", None)

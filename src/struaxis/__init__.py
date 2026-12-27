@@ -1,7 +1,10 @@
 """Struaxis: local-first, adapter-driven DAG runtime.
 
 Core package has zero mandatory third-party dependencies. Optional extras add
-HTTP adapters (``struaxis[http]``) and development tooling (``struaxis[dev]``).
+HTTP adapters (``struaxis[http]``), Hugging Face Hub support (``struaxis[hf]``),
+Kubernetes jobs (``struaxis[k8s]``), OpenTelemetry support (``struaxis[otel]``),
+the complete runtime set (``struaxis[all]``) and development tooling
+(``struaxis[dev]``).
 """
 
 from __future__ import annotations
@@ -39,4 +42,4 @@ __all__ = [
     "node",
 ]
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"

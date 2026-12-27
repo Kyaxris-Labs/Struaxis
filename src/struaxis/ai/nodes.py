@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from struaxis.adapters.gates import HashLockGate, OverlapGate, SchemaGate
+from struaxis.adapters.gates import DedupGate, HashLockGate, OverlapGate, PiiGate, SchemaGate
 from struaxis.adapters.teacher import (
     OpenAICompatibleTeacher,
     TeacherConfig,
@@ -122,6 +122,117 @@ def make_overlap_gate_node(
         return {"candidates": candidates, "report": _report(result)}
 
     return _overlap_gate
+
+
+def make_pii_gate_node(
+    types: Sequence[str] | str | None = None,
+    *,
+    text_fields: Sequence[str] | str = ("text",),
+    id_field: str = "id",
+    custom_patterns: Mapping[str, str] | None = None,
+    name: str = "pii_gate",
+) -> NodeSpec:
+    """Build an uncached node that rejects candidates containing PII."""
+
+    gate = PiiGate(
+        types=types,
+        text_fields=text_fields,
+        id_field=id_field,
+        custom_patterns=custom_patterns,
+        name=name,
+    )
+    version = "1-" + hash_json(
+        {
+            "types": list(gate.types),
+            "text_fields": list(gate.text_fields),
+            "id_field": gate.id_field,
+            "custom_patterns": gate.custom_patterns,
+        }
+    )[:12]
+
+    @node(
+        name=name,
+        version=version,
+        inputs={"candidates": JSON},
+        outputs={"candidates": JSON, "report": JSON},
+        cache=False,
+    )
+    def _pii_gate(ctx, inputs, config):
+        candidates = _load_json_input(ctx, inputs["candidates"])
+        if isinstance(candidates, Mapping) and isinstance(candidates.get("records"), list):
+            candidates = candidates["records"]
+        if not isinstance(candidates, list):
+            raise NodeExecutionError("pii candidates must be a JSON list of records")
+        result = gate.check(candidates)
+        if not result.accepted:
+            raise GateRejected(f"{name} rejected candidates: {'; '.join(result.errors)}")
+        return {"candidates": candidates, "report": _report(result)}
+
+    return _pii_gate
+
+
+def make_dedup_gate_node(
+    reference_records: Sequence[Any] | None = None,
+    *,
+    text_fields: Sequence[str] | str = ("text",),
+    id_field: str = "id",
+    ngram_size: int = 5,
+    jaccard_threshold: float = 0.8,
+    normalize: bool = True,
+    min_chars: int = 1,
+    name: str = "dedup_gate",
+) -> NodeSpec:
+    """Build an uncached node that rejects duplicate or near-duplicate candidates."""
+
+    if reference_records is not None and isinstance(reference_records, (str, bytes, bytearray)):
+        raise TypeError("reference_records must be an iterable of records")
+    try:
+        frozen_references = (
+            copy.deepcopy(list(reference_records)) if reference_records is not None else None
+        )
+    except TypeError:
+        raise TypeError("reference_records must be an iterable of records") from None
+    gate = DedupGate(
+        frozen_references,
+        text_fields=text_fields,
+        id_field=id_field,
+        ngram_size=ngram_size,
+        jaccard_threshold=jaccard_threshold,
+        normalize=normalize,
+        min_chars=min_chars,
+        name=name,
+    )
+    version = "1-" + hash_json(
+        {
+            "reference_records": frozen_references,
+            "text_fields": list(gate.text_fields),
+            "id_field": gate.id_field,
+            "ngram_size": gate.ngram_size,
+            "jaccard_threshold": gate.jaccard_threshold,
+            "normalize": gate.normalize,
+            "min_chars": gate.min_chars,
+        }
+    )[:12]
+
+    @node(
+        name=name,
+        version=version,
+        inputs={"candidates": JSON},
+        outputs={"candidates": JSON, "report": JSON},
+        cache=False,
+    )
+    def _dedup_gate(ctx, inputs, config):
+        candidates = _load_json_input(ctx, inputs["candidates"])
+        if isinstance(candidates, Mapping) and isinstance(candidates.get("records"), list):
+            candidates = candidates["records"]
+        if not isinstance(candidates, list):
+            raise NodeExecutionError("dedup candidates must be a JSON list of records")
+        result = gate.check(candidates)
+        if not result.accepted:
+            raise GateRejected(f"{name} rejected candidates: {'; '.join(result.errors)}")
+        return {"candidates": candidates, "report": _report(result)}
+
+    return _dedup_gate
 
 
 def make_hash_lock_gate_node(
@@ -380,8 +491,10 @@ def make_teacher_batch_node(
 
 __all__ = [
     "make_command_node",
+    "make_dedup_gate_node",
     "make_hash_lock_gate_node",
     "make_overlap_gate_node",
+    "make_pii_gate_node",
     "make_schema_gate_node",
     "make_teacher_batch_node",
 ]

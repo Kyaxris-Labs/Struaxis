@@ -1,4 +1,4 @@
-"""struaxis CLI: plan, run, status, resume, logs, clean, graph, doctor, instances."""
+"""struaxis CLI: plan, run, status, resume, logs, clean, graph, doctor, instances, runpod."""
 
 from __future__ import annotations
 
@@ -125,6 +125,34 @@ def build_parser() -> argparse.ArgumentParser:
             sub.add_argument("--max-hourly", type=float, default=2.0)
             sub.add_argument("--max-runtime-hours", type=float, default=6.0)
             sub.add_argument("--max-total", type=float, default=None)
+
+    runpod = subparsers.add_parser("runpod", parents=[common], help="Runpod v2 pod lifecycle helpers.")
+    runpod_sub = runpod.add_subparsers(dest="runpod_command", required=True)
+    runpod_sub.add_parser("balance", help="Show Runpod account balance and billing mode.")
+    runpod_sub.add_parser("list", help="List Runpod pods.")
+    rp_start = runpod_sub.add_parser("start", help="Start a Runpod pod after guard preflight.")
+    rp_start.add_argument("pod_id")
+    rp_start.add_argument("--min-balance", type=float, default=5.0)
+    rp_start.add_argument("--max-hourly", type=float, default=2.0)
+    rp_start.add_argument("--max-runtime-hours", type=float, default=6.0)
+    rp_start.add_argument("--max-total", type=float, default=None)
+    rp_start.add_argument(
+        "--require-postpaid-balance",
+        action="store_true",
+        help="Apply the minimum balance check to POSTPAID accounts too.",
+    )
+    rp_start.add_argument(
+        "--allow-postpaid-low-balance",
+        action="store_true",
+        help="Allow POSTPAID accounts below the minimum balance (default).",
+    )
+    rp_stop = runpod_sub.add_parser("stop", help="Stop a Runpod pod.")
+    rp_stop.add_argument("pod_id")
+    rp_terminate = runpod_sub.add_parser(
+        "terminate", help="Permanently terminate a Runpod pod (requires --yes)."
+    )
+    rp_terminate.add_argument("pod_id")
+    rp_terminate.add_argument("--yes", action="store_true", help="Confirm destructive termination.")
     return parser
 
 
@@ -564,6 +592,69 @@ def _cmd_instances(args: argparse.Namespace) -> int:
         client.close()
 
 
+def _cmd_runpod(args: argparse.Namespace) -> int:
+    from struaxis.adapters.runpod import RunpodBalanceGuard, RunpodClient, RunpodGuardPolicy
+
+    command = args.runpod_command
+    if command == "terminate" and not bool(getattr(args, "yes", False)):
+        raise CliError("runpod terminate is destructive: pass --yes to confirm")
+    client = RunpodClient()
+    try:
+        if command == "balance":
+            account = client.account()
+            _print_json({"balance_usd": account.balance, "billing_mode": account.billing_mode})
+            return 0
+        if command == "list":
+            rows = []
+            for pod in client.list_pods():
+                rows.append(
+                    {
+                        "id": pod.id,
+                        "name": pod.name,
+                        "status": pod.status,
+                        "hourly_cost": pod.hourly_cost,
+                        "data_center_id": pod.data_center_id,
+                        "ssh_host": pod.ssh_host,
+                        "ssh_port": pod.ssh_port,
+                    }
+                )
+            _print_json({"pods": rows})
+            return 0
+        if command == "start":
+            policy = RunpodGuardPolicy(
+                min_balance_usd=float(args.min_balance),
+                max_hourly_usd=float(args.max_hourly),
+                max_runtime_hours=float(args.max_runtime_hours),
+                max_total_usd=args.max_total,
+                require_balance_when_postpaid=bool(args.require_postpaid_balance)
+                and not bool(args.allow_postpaid_low_balance),
+            )
+            guard = RunpodBalanceGuard(client, policy)
+            decision = guard.safe_start(str(args.pod_id))
+            _print_json(
+                {
+                    "allowed": decision.allowed,
+                    "reasons": list(decision.reasons),
+                    "balance_usd": decision.balance_usd,
+                    "hourly_cost_usd": decision.hourly_cost_usd,
+                    "estimated_max_cost_usd": decision.estimated_max_cost_usd,
+                    "billing_mode": decision.billing_mode,
+                }
+            )
+            return 0 if decision.allowed else 1
+        if command == "stop":
+            RunpodBalanceGuard(client).safe_stop(str(args.pod_id))
+            _print_json({"stopped": str(args.pod_id)})
+            return 0
+        if command == "terminate":
+            client.terminate_pod(str(args.pod_id))
+            _print_json({"terminated": str(args.pod_id)})
+            return 0
+        raise CliError(f"unknown runpod command: {command}")
+    finally:
+        client.close()
+
+
 def _dispatch(args: argparse.Namespace) -> int:
     command = args.command
     handlers = {
@@ -576,6 +667,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         "graph": _cmd_graph,
         "doctor": _cmd_doctor,
         "instances": _cmd_instances,
+        "runpod": _cmd_runpod,
     }
     handler = handlers.get(command)
     if handler is None:

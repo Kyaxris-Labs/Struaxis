@@ -12,7 +12,7 @@ import math
 import os
 import random
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 from struaxis.core.errors import AdapterUnavailableError, StruaxisError
@@ -252,19 +252,53 @@ def _retry_after_seconds(response: Any) -> float | None:
     return value
 
 
-class OpenAICompatibleTeacher:
-    """Async client for OpenAI-compatible ``chat/completions`` endpoints.
+def _provider_config(
+    config: TeacherConfig,
+    *,
+    default_base_url: str,
+    default_api_key_env: str,
+    default_provider: str,
+) -> TeacherConfig:
+    """Substitute provider defaults for untouched generic TeacherConfig sentinels."""
 
-    Retry policy: retryable transport errors (``httpx.TimeoutException`` and
-    ``httpx.TransportError``) and HTTP 408/425/429/5xx responses are retried up
-    to ``config.max_retries`` times. A finite, non-negative numeric
-    ``Retry-After`` header takes precedence over computed backoff: it is
-    honored as given (not capped by ``backoff_max`` and not jittered).
-    Otherwise the delay for attempt ``n`` (0-based) is
-    ``min(backoff_max, backoff_base * 2**n) * (1 + jitter())``, capped at
-    ``backoff_max``, where ``jitter()`` returns a value in ``[0, 1]``.
-    Non-numeric ``Retry-After`` values (including HTTP dates) are ignored.
-    """
+    if not isinstance(config, TeacherConfig):
+        raise TeacherConfigError("config must be a TeacherConfig instance")
+    updates: dict[str, Any] = {}
+    if config.base_url == "https://api.openai.com/v1":
+        updates["base_url"] = default_base_url
+    if config.api_key_env == "OPENAI_API_KEY":
+        updates["api_key_env"] = default_api_key_env
+    if config.provider == "openai-compatible":
+        updates["provider"] = default_provider
+    if not updates:
+        return config
+    return replace(config, **updates)
+
+
+def _decode_response_json(
+    response: Any,
+    *,
+    request_hash_value: str,
+    secrets: Sequence[str],
+) -> Any:
+    try:
+        return response.json()
+    except Exception:
+        snippet = _redacted_body(response, secrets)
+        message = redact_text(
+            f"Teacher response was not valid JSON for request {request_hash_value}: "
+            f"{snippet or '<empty body>'}",
+            secrets,
+        )
+        raise TeacherResponseError(message) from None
+
+
+class _BaseTeacher:
+    """Shared async transport, cache, ledger, retry and batch machinery."""
+
+    @classmethod
+    def _normalize_config(cls, config: TeacherConfig) -> TeacherConfig:
+        return config
 
     def __init__(
         self,
@@ -277,18 +311,42 @@ class OpenAICompatibleTeacher:
         sleep: Callable[[float], Any] | None = None,
         jitter: Callable[[], float] | None = None,
         environ: Mapping[str, str] | None = None,
+        budget: Any = None,
+        cache: Any = None,
     ) -> None:
         if not isinstance(config, TeacherConfig):
             raise TeacherConfigError("config must be a TeacherConfig instance")
+        config = self._normalize_config(config)
+        if cache is not None:
+            if ledger is not None and cache is not ledger:
+                raise TeacherConfigError(
+                    "cache and ledger cannot both be provided unless they are the same object"
+                )
+            if ledger is None:
+                ledger = cache
+        if budget is not None:
+            has_preflight = callable(getattr(budget, "require_preflight", None))
+            has_record = callable(getattr(budget, "record_response", None)) or callable(
+                getattr(budget, "record", None)
+            )
+            if not (has_preflight and has_record):
+                raise TeacherConfigError("budget must be a TeacherBudgetGuard instance")
         self.config = config
         self.ledger = ledger
         self.run_id = run_id
         self.node_name = node_name
+        self.budget = budget
         self._client = client
         self._owns_client = client is None
         self._sleep: Callable[[float], Any] = sleep if sleep is not None else asyncio.sleep
         self._jitter: Callable[[], float] = jitter if jitter is not None else random.random
         self._environ = environ
+
+    def __repr__(self) -> str:
+        return (
+            f"{type(self).__name__}(model={self.config.model!r}, "
+            f"provider={self.config.provider!r}, base_url={self.config.base_url!r})"
+        )
 
     @property
     def client(self) -> Any:
@@ -296,7 +354,7 @@ class OpenAICompatibleTeacher:
 
         return self._client
 
-    async def __aenter__(self) -> OpenAICompatibleTeacher:
+    async def __aenter__(self) -> _BaseTeacher:
         return self
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -310,6 +368,11 @@ class OpenAICompatibleTeacher:
             self._client = None
             await client.aclose()
 
+    async def close(self) -> None:
+        """Alias for :meth:`aclose`."""
+
+        await self.aclose()
+
     def _ensure_client(self) -> Any:
         if self._client is not None:
             return self._client
@@ -317,7 +380,7 @@ class OpenAICompatibleTeacher:
             import httpx
         except ImportError as exc:
             raise AdapterUnavailableError(
-                "OpenAICompatibleTeacher requires the optional 'httpx' dependency; "
+                f"{type(self).__name__} requires the optional 'httpx' dependency; "
                 "install it with: pip install 'struaxis[http]'"
             ) from exc
         self._client = httpx.AsyncClient(
@@ -395,6 +458,28 @@ class OpenAICompatibleTeacher:
         merged.pop("messages", None)
         return messages, merged
 
+    def _build_url(self) -> str:
+        raise NotImplementedError
+
+    def _build_headers(self, api_key: str) -> dict[str, str]:
+        raise NotImplementedError
+
+    def _build_payload(
+        self,
+        messages: list[dict[str, Any]],
+        merged_params: dict[str, Any],
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def _parse_success_response(
+        self,
+        response: Any,
+        *,
+        request_hash_value: str,
+        secrets: Sequence[str],
+    ) -> tuple[str, str, dict[str, int], str | None]:
+        raise NotImplementedError
+
     async def complete(
         self,
         messages_or_request: TeacherRequest | Sequence[Mapping[str, Any]],
@@ -402,7 +487,13 @@ class OpenAICompatibleTeacher:
         params: Mapping[str, Any] | None = None,
         request_id: str | None = None,
     ) -> TeacherResponse:
-        """Complete one chat request, using the response cache when available."""
+        """Complete one chat request, using the response cache when available.
+
+        Cache hits skip credential lookup, HTTP and budget accounting entirely:
+        they add zero requests, tokens and spend to the configured budget guard.
+        Uncached requests run the budget preflight once before credentials or
+        HTTP are touched, and record the successful response once afterwards.
+        """
 
         request = self._coerce_request(messages_or_request, params=params, request_id=request_id)
         messages, merged_params = self._prepare(request)
@@ -424,21 +515,16 @@ class OpenAICompatibleTeacher:
                 self._record_usage(response, cached=True)
                 return response
 
+        if self.budget is not None:
+            self.budget.require_preflight()
         api_key = self._read_api_key()
         secrets = (api_key,)
         client = self._ensure_client()
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        }
-        payload: dict[str, Any] = {
-            **merged_params,
-            "model": self.config.model,
-            "messages": messages,
-        }
+        headers = self._build_headers(api_key)
+        payload = self._build_payload(messages, merged_params)
         http_response = await self._post_with_retries(
             client,
-            url=f"{self.config.base_url.rstrip('/')}/chat/completions",
+            url=self._build_url(),
             payload=payload,
             headers=headers,
             request_hash_value=hash_value,
@@ -450,15 +536,6 @@ class OpenAICompatibleTeacher:
             secrets=secrets,
         )
         cost_usd = self._compute_cost(usage)
-        if self.ledger is not None:
-            self.ledger.put_llm_response(
-                hash_value,
-                provider=self.config.provider,
-                model=model,
-                response={"content": content, "finish_reason": finish_reason, "usage": usage},
-                usage=usage,
-                cost_usd=cost_usd,
-            )
         response = TeacherResponse(
             request_id=request.request_id,
             content=content,
@@ -469,6 +546,26 @@ class OpenAICompatibleTeacher:
             cached=False,
             finish_reason=finish_reason,
         )
+        if self.budget is not None:
+            record_response = getattr(self.budget, "record_response", None)
+            if callable(record_response):
+                record_response(response)
+            else:
+                self.budget.record(
+                    requests=1,
+                    prompt_tokens=usage["prompt_tokens"],
+                    completion_tokens=usage["completion_tokens"],
+                    cost_usd=cost_usd,
+                )
+        if self.ledger is not None:
+            self.ledger.put_llm_response(
+                hash_value,
+                provider=self.config.provider,
+                model=model,
+                response={"content": content, "finish_reason": finish_reason, "usage": usage},
+                usage=usage,
+                cost_usd=cost_usd,
+            )
         self._record_usage(response, cached=False)
         return response
 
@@ -645,59 +742,6 @@ class OpenAICompatibleTeacher:
         if inspect.isawaitable(result):
             await result
 
-    def _parse_success_response(
-        self,
-        response: Any,
-        *,
-        request_hash_value: str,
-        secrets: Sequence[str],
-    ) -> tuple[str, str, dict[str, int], str | None]:
-        try:
-            data = response.json()
-        except Exception:
-            snippet = _redacted_body(response, secrets)
-            message = redact_text(
-                f"Teacher response was not valid JSON for request {request_hash_value}: "
-                f"{snippet or '<empty body>'}",
-                secrets,
-            )
-            raise TeacherResponseError(message) from None
-        if not isinstance(data, Mapping):
-            raise TeacherResponseError(
-                f"Malformed teacher response for request {request_hash_value}: "
-                "response JSON must be an object"
-            )
-        choices = data.get("choices")
-        if not isinstance(choices, list) or not choices:
-            raise TeacherResponseError(
-                f"Malformed teacher response for request {request_hash_value}: "
-                "response must include a non-empty 'choices' list"
-            )
-        choice = choices[0]
-        if not isinstance(choice, Mapping):
-            raise TeacherResponseError(
-                f"Malformed teacher response for request {request_hash_value}: "
-                "first choice must be an object"
-            )
-        message_obj = choice.get("message")
-        if not isinstance(message_obj, Mapping):
-            raise TeacherResponseError(
-                f"Malformed teacher response for request {request_hash_value}: "
-                "first choice must include a 'message' object"
-            )
-        content = message_obj.get("content")
-        if not isinstance(content, str):
-            raise TeacherResponseError(
-                f"Malformed teacher response for request {request_hash_value}: "
-                "message 'content' must be a string"
-            )
-        raw_model = data.get("model")
-        model = raw_model if isinstance(raw_model, str) and raw_model else self.config.model
-        usage = _normalize_usage(data.get("usage"))
-        raw_finish_reason = choice.get("finish_reason")
-        finish_reason = raw_finish_reason if isinstance(raw_finish_reason, str) else None
-        return content, model, usage, finish_reason
-
     def _compute_cost(self, usage: Mapping[str, int]) -> float:
         input_price = self.config.input_cost_per_million
         output_price = self.config.output_cost_per_million
@@ -777,3 +821,91 @@ class OpenAICompatibleTeacher:
             cached=cached,
             metadata={"request_hash": response.request_hash},
         )
+
+
+class OpenAICompatibleTeacher(_BaseTeacher):
+    """Async client for OpenAI-compatible ``chat/completions`` endpoints.
+
+    Retry policy: retryable transport errors (``httpx.TimeoutException`` and
+    ``httpx.TransportError``) and HTTP 408/425/429/5xx responses are retried up
+    to ``config.max_retries`` times. A finite, non-negative numeric
+    ``Retry-After`` header takes precedence over computed backoff: it is
+    honored as given (not capped by ``backoff_max`` and not jittered).
+    Otherwise the delay for attempt ``n`` (0-based) is
+    ``min(backoff_max, backoff_base * 2**n) * (1 + jitter())``, capped at
+    ``backoff_max``, where ``jitter()`` returns a value in ``[0, 1]``.
+    Non-numeric ``Retry-After`` values (including HTTP dates) are ignored.
+    """
+
+    def _build_url(self) -> str:
+        return f"{self.config.base_url.rstrip('/')}/chat/completions"
+
+    def _build_headers(self, api_key: str) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+
+    def _build_payload(
+        self,
+        messages: list[dict[str, Any]],
+        merged_params: dict[str, Any],
+    ) -> dict[str, Any]:
+        return {
+            **merged_params,
+            "model": self.config.model,
+            "messages": messages,
+        }
+
+    def _parse_success_response(
+        self,
+        response: Any,
+        *,
+        request_hash_value: str,
+        secrets: Sequence[str],
+    ) -> tuple[str, str, dict[str, int], str | None]:
+        try:
+            data = response.json()
+        except Exception:
+            snippet = _redacted_body(response, secrets)
+            message = redact_text(
+                f"Teacher response was not valid JSON for request {request_hash_value}: "
+                f"{snippet or '<empty body>'}",
+                secrets,
+            )
+            raise TeacherResponseError(message) from None
+        if not isinstance(data, Mapping):
+            raise TeacherResponseError(
+                f"Malformed teacher response for request {request_hash_value}: "
+                "response JSON must be an object"
+            )
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise TeacherResponseError(
+                f"Malformed teacher response for request {request_hash_value}: "
+                "response must include a non-empty 'choices' list"
+            )
+        choice = choices[0]
+        if not isinstance(choice, Mapping):
+            raise TeacherResponseError(
+                f"Malformed teacher response for request {request_hash_value}: "
+                "first choice must be an object"
+            )
+        message_obj = choice.get("message")
+        if not isinstance(message_obj, Mapping):
+            raise TeacherResponseError(
+                f"Malformed teacher response for request {request_hash_value}: "
+                "first choice must include a 'message' object"
+            )
+        content = message_obj.get("content")
+        if not isinstance(content, str):
+            raise TeacherResponseError(
+                f"Malformed teacher response for request {request_hash_value}: "
+                "message 'content' must be a string"
+            )
+        raw_model = data.get("model")
+        model = raw_model if isinstance(raw_model, str) and raw_model else self.config.model
+        usage = _normalize_usage(data.get("usage"))
+        raw_finish_reason = choice.get("finish_reason")
+        finish_reason = raw_finish_reason if isinstance(raw_finish_reason, str) else None
+        return content, model, usage, finish_reason
